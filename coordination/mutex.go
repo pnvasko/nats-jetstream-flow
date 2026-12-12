@@ -58,7 +58,9 @@ type Mutex struct {
 //	kv: The NATS JetStream KeyValue store to use for the lock.
 //	key: The unique identifier for this lock in the KV store.
 //	renewalInterval: How often the lock should attempt to renew its lease. Must be > 0.
-//	maxRetries: The maximum number of attempts to acquire the lock (0 for unlimited).
+//	maxRetries: How many times Lock may lose the race for a released lock to another instance,
+//	            and how many attempts Unlock makes on revision conflicts (0 for unlimited). Waiting while
+//	            the lock is held does not count; bound it with the context passed to Lock.
 //	maxLockDuration: The maximum time an instance can hold the lock. If exceeded, a deadlock warning is logged.
 //	                 A value of 0 means no maximum duration check.
 //	logger: A logger instance for mutex operations.
@@ -185,11 +187,17 @@ func (m *Mutex) expireLeaseLocked() bool {
 	return false
 }
 
-// Lock attempts to acquire the lock, waiting and retrying with exponential backoff and jitter
-// until the lock is acquired, the context is cancelled, or max retries are exceeded.
+// Lock acquires the lock, waiting while another instance holds it. It watches the key to
+// try again as soon as the holder releases it, and also tries again at intervals growing
+// to about 2s (with jitter), as a key that expires with the bucket TTL is removed without
+// notifying watchers.
+//
+// Waiting while the lock is held is bounded only by ctx. maxRetries limits how many times
+// Lock may lose the race for a released lock to another instance.
+//
 // Returns ErrLockHeld if this instance already holds the lock.
-// Returns ErrMaxRetriesExceeded if max retries are hit.
-// Returns context.Canceled or context.DeadlineExceeded if the provided context is done.
+// Returns ErrMaxRetriesExceeded once maxRetries races for the released lock have been lost.
+// Returns the cause of ctx (such as context.Canceled or context.DeadlineExceeded) if ctx ends.
 func (m *Mutex) Lock(ctx context.Context) error {
 	m.logger.Ctx(ctx).Debug("starting lock acquisition attempt")
 	m.mu.Lock()
@@ -204,85 +212,76 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	backoff := time.Millisecond * 50
 	maxBackoff := time.Second * 2
 
-	timer := time.NewTimer(time.Hour)
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	defer timer.Stop()
-
-	retryCount := 0
-	timer.Reset(0)
+	attempts := 0
+	lostRaces := 0
+	// afterRelease is set when this attempt follows a release seen on the watch, so losing it
+	// means another instance took the lock first.
+	afterRelease := false
 
 	for {
-		if m.maxRetries > 0 && retryCount >= m.maxRetries {
-			l.Warnf("Lock acquisition for key '%s' failed after %d attempts (instance %s)", m.key, retryCount, m.idString)
-			return ErrMaxRetriesExceeded
-		}
-
-		select {
-		case <-ctx.Done():
-			cause := context.Cause(ctx)
+		if cause := context.Cause(ctx); cause != nil {
 			l.Debugf("Lock acquisition cancelled or timed out for key '%s' (instance %s): %v", m.key, m.idString, cause)
 			return cause
+		}
+		attempts++
 
-		case <-timer.C:
-			retryCount++
+		start := time.Now()
+		rev, err := m.kv.Create(ctx, m.key, m.id)
+		if err == nil {
+			l.Debugf("Lock acquired for key '%s' with revision %d after %d attempts (instance %s)", m.key, rev, attempts, m.idString)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.acquired = true
+			m.lockRevision = rev
+			m.lockAcquiredAt = start
+			m.leaseUntil = start.Add(m.kvTTL)
+			m.setupRenewalAndDeadlockCheck()
+			return nil
+		}
 
-			start := time.Now()
-			rev, err := m.kv.Create(ctx, m.key, m.id)
-			if err == nil {
-				l.Debugf("Lock acquired for key '%s' with revision %d after %d attempts (instance %s)", m.key, rev, retryCount, m.idString)
-				m.mu.Lock()
-				defer m.mu.Unlock()
-				m.acquired = true
-				m.lockRevision = rev
-				m.lockAcquiredAt = start
-				m.leaseUntil = start.Add(m.kvTTL)
-				m.setupRenewalAndDeadlockCheck()
-				return nil
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			l.Warnf("Lock context cancelled or timed out for key '%s' during create attempt: %v", m.key, ctxErr)
+			return ctxErr
+		}
+
+		if !errors.Is(err, jetstream.ErrKeyExists) {
+			l.Errorf("Failed to attempt lock creation for key '%s' (instance %s): %v", m.key, m.idString, err)
+			return fmt.Errorf("nats kv create failed: %w", err)
+		}
+
+		if afterRelease {
+			lostRaces++
+			if m.maxRetries > 0 && lostRaces >= m.maxRetries {
+				l.Warnf("Lock acquisition for key '%s' lost the released lock %d times (instance %s)", m.key, lostRaces, m.idString)
+				return ErrMaxRetriesExceeded
 			}
+		}
 
-			if ctxErr := context.Cause(ctx); ctxErr != nil {
-				l.Warnf("Lock context cancelled or timed out for key '%s' during create attempt: %v", m.key, ctxErr)
-				return ctxErr
-			}
+		backoff = minDuration(backoff*2, maxBackoff)
+		// The package-level generator is safe for concurrent Lock calls on one instance.
+		jitter := time.Duration(float64(backoff) * (rand.Float64()*0.4 - 0.2))
+		pollAfter := backoff + jitter
+		if pollAfter <= 0 {
+			pollAfter = time.Millisecond * 10 // Ensure a minimum delay
+		}
 
-			if !errors.Is(err, jetstream.ErrKeyExists) {
-				l.Errorf("Failed to attempt lock creation for key '%s' (instance %s): %v", m.key, m.idString, err)
-				return fmt.Errorf("nats kv create failed: %w", err)
-			}
-
-			keyDeleted, err := m.waitForRelease(ctx, l)
-			if err != nil {
-				return err
-			}
-
-			if keyDeleted {
-				timer.Reset(0)
-			} else {
-				backoff = minDuration(backoff*2, maxBackoff)
-				// The package-level generator is safe for concurrent Lock calls on one instance.
-				jitter := time.Duration(float64(backoff) * (rand.Float64()*0.4 - 0.2))
-				nextTry := backoff + jitter
-				if nextTry <= 0 {
-					nextTry = time.Millisecond * 10 // Ensure a minimum delay
-				}
-				timer.Reset(nextTry)
-				l.Debugf("Retrying lock acquisition for key '%s' after %v (attempt %d/%d, instance %s)",
-					m.key, nextTry, retryCount, m.maxRetries, m.idString)
-			}
+		afterRelease, err = m.waitForRelease(ctx, l, pollAfter)
+		if err != nil {
+			return err
+		}
+		if !afterRelease {
+			l.Debugf("Lock key '%s' still held after %v, trying again (attempt %d, instance %s)",
+				m.key, pollAfter, attempts, m.idString)
 		}
 	}
 }
 
-// waitForRelease watches the lock key after a failed Create and reports whether the key was
-// deleted or purged (try again at once) or still held (back off). It runs once per Lock
-// attempt and stops its watcher before returning, so contended Lock calls do not pile up
+// waitForRelease watches the lock key after a failed Create until the key is deleted or
+// purged, or found absent (released: try again at once), or until pollAfter has passed
+// (try again in case the key expired silently). The holder's renewals do not end the
+// wait. It stops its watcher before returning, so contended Lock calls do not pile up
 // deferred stops or live watchers across attempts.
-func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithCtx) (keyDeleted bool, err error) {
+func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithCtx, pollAfter time.Duration) (released bool, err error) {
 	l.Debugf("Lock key '%s' exists, starting watch (instance %s)", m.key, m.idString)
 	watcher, watchErr := m.kv.Watch(ctx, m.key)
 	if watchErr != nil {
@@ -295,7 +294,9 @@ func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithC
 	}
 	defer func() {
 		stopErr := watcher.Stop()
-		if stopErr != nil &&
+		// A watch started with ctx is torn down with it, so stop errors after ctx ends are
+		// expected.
+		if stopErr != nil && ctx.Err() == nil &&
 			!errors.Is(stopErr, nats.ErrTimeout) &&
 			!errors.Is(stopErr, context.Canceled) &&
 			!errors.Is(stopErr, context.DeadlineExceeded) {
@@ -303,25 +304,38 @@ func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithC
 		}
 	}()
 
-	select {
-	case <-ctx.Done():
-		cause := context.Cause(ctx)
-		l.Warnf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
-		return false, cause
-	case update, ok := <-watcher.Updates():
-		switch {
-		case !ok:
-			l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
-			return true, nil
-		case update == nil:
-			l.Debugf("Watcher sentinel or no immediate delete observed for key '%s' (instance %s); applying backoff", m.key, m.idString)
+	timer := time.NewTimer(pollAfter)
+	defer timer.Stop()
+
+	updates := watcher.Updates()
+	seenValue := false
+	for {
+		select {
+		case <-ctx.Done():
+			cause := context.Cause(ctx)
+			l.Debugf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
+			return false, cause
+		case <-timer.C:
 			return false, nil
-		case update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge:
-			l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
-			return true, nil
-		default:
-			l.Debugf("Watched key '%s' updated (Op: %s), retrying after backoff (instance %s)", m.key, update.Operation().String(), m.idString)
-			return false, nil
+		case update, ok := <-updates:
+			switch {
+			case !ok:
+				// The watch ended early; fall back to the poll timer.
+				l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
+				updates = nil
+			case update == nil:
+				// End of the initial values: with none, the key is already gone.
+				if !seenValue {
+					l.Debugf("Watched key '%s' is absent, attempting lock again (instance %s)", m.key, m.idString)
+					return true, nil
+				}
+			case update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge:
+				l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
+				return true, nil
+			default:
+				// The current holder's value, or a renewal of it: keep waiting.
+				seenValue = true
+			}
 		}
 	}
 }
