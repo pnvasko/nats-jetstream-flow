@@ -39,11 +39,15 @@ type Mutex struct {
 	maxRetries      int           // Maximum number of retry attempts (0 = unlimited)
 	maxLockDuration time.Duration // Maximum duration a lock can be held
 	lockAcquiredAt  time.Time     // When the lock was acquired
-	deadlockCheck   *time.Timer   // Timer for deadlock detection
+	deadlockCheck   *time.Timer   // Timer for deadlock detection, or for the end of a fixed lease
 
-	mu           sync.Mutex // Protects acquired, lockRevision, cancelRenewal, deadlockCheck, lockAcquiredAt
+	mu           sync.Mutex // Protects acquired, lockRevision, leaseUntil, cancelRenewal, deadlockCheck, lockAcquiredAt
 	acquired     bool
 	lockRevision uint64
+	// leaseUntil is the latest time this instance may assume the key is still its own: the
+	// start of the last successful write plus the TTL that write carries. Past it, the key
+	// may have expired on the server and been taken by another instance.
+	leaseUntil time.Time
 
 	rng    *rand.Rand
 	logger common.Logger
@@ -102,6 +106,12 @@ func NewMutex(kv jetstream.KeyValue, key string, renewalInterval time.Duration, 
 }
 
 // TryLock attempts to acquire the lock immediately without waiting.
+//
+// With ttl > 0 the key is created with that per-key TTL (the bucket needs LimitMarkerTTL,
+// NATS 2.11+) and the lock is a fixed lease: it is not renewed, and this instance stops
+// considering it held once ttl has elapsed, by which time the server expires the key.
+// With ttl <= 0 the lease follows the bucket TTL and is renewed in the background.
+//
 // Returns ErrLockHeld if this instance already holds the lock.
 // Returns ErrLockAlreadyHeldByOther if another instance holds the lock.
 // Returns other errors for NATS-related issues.
@@ -113,15 +123,14 @@ func (m *Mutex) TryLock(ctx context.Context, ttl time.Duration) error {
 	}
 	m.mu.Unlock()
 
-	// jetstream.KeyTTL(15*time.Minute)
 	var opts []jetstream.KVCreateOpt
 	if ttl > 0 {
-		m.mu.Lock()
-		m.maxLockDuration = ttl + ttl/10
-		m.mu.Unlock()
 		opts = append(opts, jetstream.KeyTTL(ttl))
 	}
 
+	// The server starts the key's TTL when it stores it, which is after start, so a lease
+	// measured from start always ends locally before the key expires.
+	start := time.Now()
 	rev, err := m.kv.Create(ctx, m.key, m.id, opts...)
 	if err != nil {
 		// Contention
@@ -138,10 +147,45 @@ func (m *Mutex) TryLock(ctx context.Context, ttl time.Duration) error {
 
 	m.acquired = true
 	m.lockRevision = rev
-	m.lockAcquiredAt = time.Now()
+	m.lockAcquiredAt = start
 
-	m.setupRenewalAndDeadlockCheck() // Helper function for common setup
+	if ttl > 0 {
+		m.startFixedLease(start.Add(ttl))
+		return nil
+	}
+	m.leaseUntil = start.Add(m.kvTTL)
+	m.setupRenewalAndDeadlockCheck()
 	return nil
+}
+
+// startFixedLease arms a timer that ends ownership at until; nothing is renewed.
+// Assumes m.mu is locked by the caller.
+func (m *Mutex) startFixedLease(until time.Time) {
+	m.stopRenewalAndDeadlockCheck()
+	m.leaseUntil = until
+	m.deadlockCheck = time.AfterFunc(time.Until(until), func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.expireLeaseLocked()
+	})
+}
+
+// expireLeaseLocked drops ownership if the lease has run out, and reports whether the lock
+// is still held. Assumes m.mu is locked by the caller.
+func (m *Mutex) expireLeaseLocked() bool {
+	if !m.acquired {
+		return false
+	}
+	if time.Now().Before(m.leaseUntil) {
+		return true
+	}
+	m.logger.Ctx(context.Background()).Sugar().Warnf(
+		"Lease for key '%s' (instance %s) ran out at %s; no longer considering the lock held",
+		m.key, m.idString, m.leaseUntil.Format(time.RFC3339Nano))
+	m.stopRenewalAndDeadlockCheck()
+	m.acquired = false
+	m.lockRevision = 0
+	return false
 }
 
 // Lock attempts to acquire the lock, waiting and retrying with exponential backoff and jitter
@@ -190,6 +234,7 @@ func (m *Mutex) Lock(ctx context.Context) error {
 		case <-timer.C:
 			retryCount++
 
+			start := time.Now()
 			rev, err := m.kv.Create(ctx, m.key, m.id)
 			if err == nil {
 				l.Debugf("Lock acquired for key '%s' with revision %d after %d attempts (instance %s)", m.key, rev, retryCount, m.idString)
@@ -197,7 +242,8 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				defer m.mu.Unlock()
 				m.acquired = true
 				m.lockRevision = rev
-				m.lockAcquiredAt = time.Now()
+				m.lockAcquiredAt = start
+				m.leaseUntil = start.Add(m.kvTTL)
 				m.setupRenewalAndDeadlockCheck()
 				return nil
 			}
@@ -435,17 +481,23 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.mu.Lock()
-			if !m.acquired {
+			if !m.expireLeaseLocked() {
 				m.mu.Unlock()
-				l.Warnf("Renewal routine for key '%s' (instance %s) stopping: lock no longer marked as acquired.", m.key, m.idString)
+				l.Warnf("Renewal routine for key '%s' (instance %s) stopping: lock no longer held.", m.key, m.idString)
 				return
 			}
 			currentRevision := m.lockRevision
 			ownerID := m.id
+			leaseUntil := m.leaseUntil
 			m.mu.Unlock() // Unlock before NATS call
 
 			l.Debugf("Renewing lock for key '%s' with revision %d (instance %s)", m.key, currentRevision, m.idString)
-			newRev, err := m.kv.Update(ctx, m.key, ownerID, currentRevision)
+			// A renewal that only completes after the lease ran out cannot be trusted, so the
+			// call is bounded by the lease.
+			attemptStart := time.Now()
+			updateCtx, cancelUpdate := context.WithDeadline(ctx, leaseUntil)
+			newRev, err := m.kv.Update(updateCtx, m.key, ownerID, currentRevision)
+			cancelUpdate()
 			m.mu.Lock() // Re-lock to update state
 
 			if !m.acquired {
@@ -456,6 +508,8 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 
 			if err == nil {
 				m.lockRevision = newRev
+				// The update replaced the key, which now expires through the bucket TTL.
+				m.leaseUntil = attemptStart.Add(m.kvTTL)
 				if newRev != currentRevision {
 					l.Debugf("Lock successfully renewed for key '%s', new revision %d (instance %s)", m.key, newRev, m.idString)
 				} else {
@@ -487,6 +541,10 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 					}
 					m.mu.Unlock()
 					return
+				} else if !m.expireLeaseLocked() {
+					l.Warnf("Renewal for key '%s' failed (revision %d, instance %s): %v. The lease has run out; stopping renewal.", m.key, currentRevision, m.idString, err)
+					m.mu.Unlock()
+					return
 				} else {
 					l.Warnf("Renewal for key '%s' failed with NATS error (revision %d, instance %s): %v. Will retry on next tick.", m.key, currentRevision, m.idString, err)
 				}
@@ -496,11 +554,12 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 	}
 }
 
-// IsAcquired returns true if this Mutex instance currently holds the lock.
+// IsAcquired returns true if this Mutex instance currently holds the lock: it acquired it
+// and its lease has not run out.
 func (m *Mutex) IsAcquired() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.acquired
+	return m.expireLeaseLocked()
 }
 
 // GetLockOwnerID returns the unique ID of this mutex instance.
@@ -512,16 +571,7 @@ func (m *Mutex) GetLockOwnerID() []byte {
 // the renewal goroutine and the deadlock detection timer.
 // Assumes m.mu is locked by the caller.
 func (m *Mutex) setupRenewalAndDeadlockCheck() {
-	// If a previous renewal/deadlock check was active (e.g., from a failed Lock attempt), stop it.
-	// This is defensive and might not be strictly needed if `acquired` state is always reset.
-	if m.deadlockCheck != nil {
-		m.deadlockCheck.Stop()
-		m.deadlockCheck = nil
-	}
-	if m.cancelRenewal != nil {
-		m.cancelRenewal()
-		// Wait for the old goroutine to stop if necessary, though not strictly required if m.acquired becomes false.
-	}
+	m.stopRenewalAndDeadlockCheck()
 
 	if m.maxLockDuration > 0 {
 		m.deadlockCheck = time.AfterFunc(m.maxLockDuration, func() {
@@ -537,6 +587,19 @@ func (m *Mutex) setupRenewalAndDeadlockCheck() {
 		defer m.renewalWG.Done()
 		m.startRenewal(m.renewalCtx)
 	}()
+}
+
+// stopRenewalAndDeadlockCheck stops the renewal goroutine and the deadlock/lease timer, if any.
+// Assumes m.mu is locked by the caller.
+func (m *Mutex) stopRenewalAndDeadlockCheck() {
+	if m.deadlockCheck != nil {
+		m.deadlockCheck.Stop()
+		m.deadlockCheck = nil
+	}
+	if m.cancelRenewal != nil {
+		m.cancelRenewal()
+		m.cancelRenewal = nil
+	}
 }
 
 // handlePotentialDeadlock is called if the maxLockDuration is exceeded.
