@@ -203,6 +203,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 	tracer trace.Tracer,
 	logger common.Logger,
 ) (*StreamSource[T], error) {
+	// Reject an unusable message type now rather than on every received message.
+	if _, err := newMessageData[T](); err != nil {
+		return nil, err
+	}
 	var err error
 	ss := &StreamSource[T]{
 		spanName:        spanName,
