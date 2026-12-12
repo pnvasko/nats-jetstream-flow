@@ -469,33 +469,25 @@ func (m *ObjectStore[T, R]) getNewValue(ctx context.Context, label string, value
 	var entryValue []byte
 	var revision uint64
 	entry, err := m.kv.Get(ctx, label)
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		if errors.Is(err, jetstream.ErrKeyDeleted) {
-			m.logger.Ctx(ctx).Sugar().Warnf("key [%s] deleted: %s", label, err.Error())
-		}
-
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			var emptyMetric T = m.objectFactory()
-			emptyRecord, emptyRecordError := emptyMetric.Empty()
-			if emptyRecordError != nil {
-				return nil, 0, fmt.Errorf("failed to create empty record: %w", emptyRecordError)
-			}
-			return emptyRecord, 0, nil
-		}
-		if errors.Is(err, jetstream.ErrBucketNotFound) {
-			return nil, 0, fmt.Errorf("objects bucket '%s' not found: %w", m.bucketName, err)
-		}
-	} else if errors.Is(err, jetstream.ErrKeyNotFound) {
+	switch {
+	case err == nil:
+		entryValue = entry.Value()
+		revision = entry.Revision()
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		// Absent, deleted or purged (Get reports deleted keys as not found): start from an
+		// empty object; revision 0 makes the caller Create the key.
 		var emptyRecordError error
 		var emptyMetric T = m.objectFactory()
-		revision = uint64(0)
 		entryValue, emptyRecordError = emptyMetric.Empty()
 		if emptyRecordError != nil {
 			return nil, 0, fmt.Errorf("failed to create empty record: %w", emptyRecordError)
 		}
-	} else {
-		entryValue = entry.Value()
-		revision = entry.Revision()
+	case errors.Is(err, jetstream.ErrBucketNotFound):
+		return nil, 0, fmt.Errorf("objects bucket '%s' not found: %w", m.bucketName, err)
+	default:
+		// A timeout, cancelled context or connection error says nothing about the stored
+		// state: never treat it as an empty object.
+		return nil, 0, fmt.Errorf("failed to read objects state for key [%s]: %w", label, err)
 	}
 
 	var object T = m.objectFactory()
