@@ -285,3 +285,63 @@ func TestStreamSinkProducerAwaitCompletionWaitsForTasks(t *testing.T) {
 	defer cancel()
 	require.NoError(t, sink.Close(ctx))
 }
+
+// ASTRA-7: stopping the sink must reach a context-aware consume handler; the input is
+// nacked so it is redelivered.
+func TestStreamSinkProducerStopReachesHandler(t *testing.T) {
+	baseCtx, logger, nc, js, err := getJS(t)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	tracer := trace.NewNoopTracerProvider().Tracer("test.stream_sink_producer.stop")
+	streamConfig, err := NewStreamConfig("test_stream_stop_01", []string{"test.stop.>"}, WithCleanupTtl(5*time.Minute))
+	require.NoError(t, err)
+	sinkConfig, err := NewStreamSinkConfig(streamConfig)
+	require.NoError(t, err)
+	noopComplete := func(context.Context, *flow.Messages) error { return nil }
+
+	for _, viaClose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viaClose=%v", viaClose), func(t *testing.T) {
+			handlerStarted := make(chan struct{})
+			handlerStopped := make(chan struct{})
+			handler := func(ctx context.Context, f *flow.Future[*Message]) error {
+				close(handlerStarted)
+				<-ctx.Done()
+				close(handlerStopped)
+				return ctx.Err()
+			}
+			sink, err := NewStreamSinkProducer[*Message](baseCtx, "stop_sink", js, handler, noopComplete, sinkConfig, tracer, logger)
+			require.NoError(t, err)
+
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			defer cancelRun()
+			require.NoError(t, sink.RunCtx(runCtx))
+
+			msg, err := NewMessage("stop-1", []byte("x"))
+			require.NoError(t, err)
+			sink.In() <- msg
+			<-handlerStarted
+
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelClose()
+			if viaClose {
+				require.NoError(t, sink.Close(closeCtx), "Close must not hang on a handler waiting on its context")
+			} else {
+				cancelRun()
+				require.NoError(t, sink.AwaitCompletion(5*time.Second), "cancelling RunCtx must end the sink")
+			}
+
+			select {
+			case <-handlerStopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the handler's context was never cancelled")
+			}
+			select {
+			case <-msg.Nacked():
+			case <-time.After(5 * time.Second):
+				t.Fatal("an input whose handler was stopped must be nacked for redelivery")
+			}
+			require.NoError(t, sink.Close(closeCtx))
+		})
+	}
+}

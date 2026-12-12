@@ -364,16 +364,21 @@ LOOP:
 					ss.logger.Ctx(ctx).Warn("stream sink build message")
 					break LOOP
 				}
-				future := flow.NewFuture[T](mm.Context(), mm)
+				// The handler's context also ends when the sink stops or the RunCtx context
+				// ends; Await then returns, and the input is nacked for redelivery.
+				jobCtx, release := flow.LinkContext(mm.Context(), ctx, ss.ctx)
+				future := flow.NewFuture[T](jobCtx, mm)
 				futures = append(futures, future)
 				ss.wg.Add(1)
 				if err := ss.consumePool.Invoke(future); err != nil {
 					ss.wg.Done()
 					ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input message", zap.Error(err))
 					future.CloseInner()
+					release()
 					return
 				}
 				errs := futures.Await()
+				release()
 				if len(errs) == 0 {
 					// Acked by the completion worker once the completion handler succeeds.
 					if !ss.submitCompletion(ctx, msgs.Copy()) {
@@ -390,24 +395,36 @@ LOOP:
 				}
 			case *flow.Messages:
 				var futures flow.Futures[T]
+				var releases []func()
+				releaseAll := func() {
+					for _, release := range releases {
+						release()
+					}
+				}
 				for _, m := range message.Messages {
 					mm, ok := m.(T)
 					if !ok {
 						ss.logger.Ctx(ctx).Warn("stream sink build message")
+						releaseAll()
 						break LOOP
 					}
 
-					future := flow.NewFuture[T](mm.Context(), mm)
+					// See the single-message path: stopping the sink cancels the handler.
+					jobCtx, release := flow.LinkContext(mm.Context(), ctx, ss.ctx)
+					releases = append(releases, release)
+					future := flow.NewFuture[T](jobCtx, mm)
 					futures = append(futures, future)
 					ss.wg.Add(1)
 					if err := ss.consumePool.Invoke(future); err != nil {
 						ss.wg.Done()
 						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
 						future.CloseInner()
+						releaseAll()
 						return
 					}
 				}
 				errs := futures.Await()
+				releaseAll()
 				// todo. select func for Ack or Nack by error
 				if len(errs) == 0 {
 					// Acked by the completion worker once the completion handler succeeds.

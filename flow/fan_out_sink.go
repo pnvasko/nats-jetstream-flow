@@ -204,23 +204,31 @@ func (fos *FanOutSink[T]) process(ctx context.Context) {
 				continue
 			}
 
-			future := NewFuture[T](message.Context(), typedMsg)
-			var futures Futures[T]
-			futures = append(futures, future)
+			// The handler's context also ends when the sink stops (Close or the constructor
+			// context) or the RunCtx context ends, so a context-aware handler is not stranded.
+			jobCtx, release := LinkContext(message.Context(), ctx, fos.ctx)
+			future := NewFuture[T](jobCtx, typedMsg)
 
 			fos.wg.Add(1)
 			if err := fos.consumePool.Invoke(future); err != nil {
 				fos.wg.Done()
 				future.CloseInner()
+				release()
 				fos.logger.Ctx(ctx).Warn("fanout sink: submit to pool failed", zap.Error(err))
 				return
 			}
 
 			select {
 			case <-future.Inner():
+				release()
 			case <-fos.closing:
+				release()
 				return
 			case <-fos.ctx.Done():
+				release()
+				return
+			case <-ctx.Done():
+				release()
 				return
 			}
 
