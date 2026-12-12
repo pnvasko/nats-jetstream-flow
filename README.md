@@ -1,6 +1,5 @@
 # nats-jetstream-flow
 
-[![Build Status](https://github.com/pnvasko/nats-jetstream-flow/actions/workflows/go.yml/badge.svg)](https://github.com/pnvasko/nats-jetstream-flow/actions/workflows/go.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pnvasko/nats-jetstream-flow.svg)](https://pkg.go.dev/github.com/pnvasko/nats-jetstream-flow)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
@@ -13,7 +12,8 @@ A Go toolkit for building reliable distributed workflows, state management, and 
 -   **Distributed Shared State:** Managing application state accessible and writable by multiple distributed instances using JetStream Key-Value.
 -   **Optimistic Concurrency Control:** Handling concurrent updates to shared state using Read-Modify-Write (RMW) cycles with automatic retries (`ErrWrongLastSequence`).
 -   **Workflow Orchestration:** Processing messages in a flow-like manner, coordinating state updates across distributed workers.
--   **Coordination Primitives:** Building higher-level concepts like distributed rate limiters or task state management on top of reliable state.
+-   **Stream Processing:** Consuming JetStream messages, passing them through composable flow stages (map, split, fan-out, merge), and publishing results back to JetStream with explicit ack/nack handling.
+-   **Coordination Primitives:** Distributed mutexes and wait groups built on JetStream KV.
 -   **Observability:** Integrating tracing and logging for better insight into distributed operations.
 
 ## Inspiration
@@ -25,7 +25,7 @@ If you are building a distributed system in Go and are using NATS JetStream, thi
 
 -   **Reduce Boilerplate:** Provides ready-to-use patterns for common distributed system challenges like state management and concurrency.
 -   **Increase Reliability:** Built-in RMW retries and context-aware operations help handle transient failures and concurrent updates.
--   **Improve Structure:** Encourages modular design through interfaces (like `Object`, `MessageHandler`).
+-   **Improve Structure:** Encourages modular design through interfaces (like `coordination.Object`, `flow.Flow`, `flow.Source` and `flow.Sink`).
 -   **Simplify Observability:** Standardized logging and tracing integration across components.
 
 ## Features
@@ -34,15 +34,19 @@ If you are building a distributed system in Go and are using NATS JetStream, thi
     -   Optimistic concurrency (RMW) with retry logic.
     -   Per-key synchronization within a single process instance to reduce internal contention.
     -   Context-aware operations (`Update`, `Read`, `Reset`, `Watch`, `Delete`).
--   **Reusable Primitives:** Concrete implementations built on `ObjectStore` for common coordination tasks (e.g., Rate Limiting in `pkg/rate_limit_object`).
--   **`handlers/MessageHandler`:** Interface for defining message processing steps in a flow.
--   **`handlers/FlowHandler`:** An orchestrator for processing messages through a sequence of `MessageHandler` steps, managing task state in JetStream KV.
+-   **`coordination/Mutex`:** A distributed lock on a JetStream KV key, with lease renewal (`Lock`) or a fixed lease (`TryLock`).
+-   **`coordination/WaitGroup`:** A distributed wait group (`Add`, `Done`, `Wait`) keyed by group ID.
+-   **Root package (`nats_jetstream_flow`):** JetStream integration for flows:
+    -   `StreamSource`: a pull consumer that decodes messages into `flow.MessageData` and acks, nacks (with configurable delay, see `Delay`) or terminates them as downstream stages report back.
+    -   `StreamSinkProducer`: publishes flow messages to a JetStream stream.
+    -   `StreamConfig` / `ConsumerConfig`: functional options for stream and consumer setup.
+-   **`flow` Package:** Composable stream-processing stages: `Map`, `MapUnTyped`, `PassThrough`, `FanOut`, `FanOutSlice`, `Split`, `SplitByPredicate`, `SplitByPredicateFlow`, `Merge`, `ChanSource`, `ChanSink` and `FanOutSink`.
 -   **`common` Package:** Standardized setup for:
-    -   Configuration loading (e.g., from environment variables).
+    -   Configuration loading from environment variables.
     -   Structured logging (e.g., using Zap, integrated with context).
     -   Distributed tracing (using OpenTelemetry).
 -   **`proto` Package:** Protobuf definitions for efficient data serialization and versioning.
--   **Comprehensive Examples:** Demonstrations covering distributed state, metrics collection, and workflow processing (`examples/`).
+-   **Examples:** Demonstrations covering metrics collection with `ObjectStore` and stream-processing pipelines (`examples/`).
 
 
 ## Architecture Highlights
@@ -50,8 +54,8 @@ If you are building a distributed system in Go and are using NATS JetStream, thi
 The library's core revolves around a few key concepts:
 
 1.  **`Object` Interface:** Represents any application-specific data structure that needs to be stored and managed in JetStream KV. It defines methods for labeling (mapping application parameters to a unique KV key), serialization (`MarshalVT`, `UnmarshalVT`), and updating (`Update`).
-2.  **`ObjectStore<T, R>`:** The generic KV abstraction. It takes an implementation of the `Object` interface (`T`) and an input type for updates (`R`). It handles the low-level JetStream KV interactions, including RMW, retries, and per-key locking.
-3.  **`MessageHandler` / `FlowHandler`:** These components consume NATS messages and orchestrate application logic. They often interact with `ObjectStore` instances to read and update shared state as part of message processing, enabling distributed workflows.
+2.  **`ObjectStore[T, R]`:** The generic KV abstraction. It takes an implementation of the `Object` interface (`T`) and an input type for updates (`R`). It handles the low-level JetStream KV interactions, including RMW, retries, and per-key locking.
+3.  **Flows:** A `StreamSource` feeds JetStream messages into a chain of `flow` stages that ends in a sink such as `StreamSinkProducer`. Each message is acked or nacked once processing finishes, and stages can read and update shared state in `ObjectStore` instances along the way.
 
 Protobuf (`proto`) and the `common` package for observability are utilized across these layers to ensure consistency and efficiency.
 
@@ -59,8 +63,8 @@ Protobuf (`proto`) and the `common` package for observability are utilized acros
 
 ### Prerequisites
 
--   Go (1.18 or higher)
--   A running NATS server with JetStream enabled.
+-   Go 1.24.2 or higher (as required by `go.mod`).
+-   A running NATS server with JetStream enabled. Per-key TTLs (`coordination.Mutex.TryLock` with a TTL) need NATS Server 2.11 or higher.
 
 ### Installation
 
@@ -69,10 +73,10 @@ go get github.com/pnvasko/nats-jetstream-flow
 ```
 
 ## Examples
-Explore the examples/ directory for more comprehensive usage patterns, including:
-- Implementing different types of distributed metrics (metrics_collection).
-- Building and running a distributed workflow with task state management (flow_handler, task_store).
-- Setting up NATS connections, logging, and tracing using the common package.
+Explore the `examples/` directory for usage patterns, including:
+- Distributed metrics on `ObjectStore` (`examples/handlers/metrics_collection.go`, `examples/models`, and the tests in `examples/metrics_test.go` and `examples/metrics_watch_test.go`).
+- Stream-processing pipelines built from `StreamSource`, `flow` stages and `StreamSinkProducer`: a command-line app with CDC, worker, search-collector and scatter-gather services (`go run ./examples --help`; see `examples/scatter_gather.go` and `examples/workers`). `examples/map_reduce.go` holds a map-reduce pipeline that is not wired into that app.
+- Setting up NATS connections, logging, and tracing using the `common` package.
 
 ## License
 This project is licensed under the MIT License - see the LICENSE file for details.
