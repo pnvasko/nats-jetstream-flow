@@ -43,6 +43,12 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 		logger: logger,
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
+	ok := false
+	defer func() {
+		if !ok {
+			w.cancel()
+		}
+	}()
 
 	for _, opt := range opts {
 		if err := opt(w); err != nil {
@@ -70,6 +76,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 	kv, err := js.CreateKeyValue(w.ctx, keyValueConfig)
 	if err == nil {
 		w.kv = kv
+		ok = true
 		return w, nil
 	}
 
@@ -79,6 +86,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 			return nil, fmt.Errorf("failed to bind to existing KV store '%s': %s", w.bucketName, err.Error())
 		}
 		w.kv = kv
+		ok = true
 		return w, nil
 	} else {
 		return nil, fmt.Errorf("failed to create/get KV store '%s': %s", w.bucketName, err.Error())
@@ -259,6 +267,14 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 	}
 }
 
+// Shutdown releases the instance: it cancels the context derived in NewWaitGroup, so
+// pending Wait calls return context.Canceled. It does not touch any group's state in the
+// bucket; use Close for that. Call it once the instance is no longer needed.
+func (w *WaitGroup) Shutdown() {
+	w.cancel()
+}
+
+// Close removes the state of one group from the bucket.
 func (w *WaitGroup) Close(ctx context.Context, groupId string) error {
 	w.mu.Lock() // Ensure no other operations are mid-RMW
 	defer w.mu.Unlock()
