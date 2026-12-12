@@ -29,9 +29,13 @@ func (sf *SubFlowDefinition) Via(next Flow) Flow {
 	return next
 }
 
+// Stopped reports when the sub-flow's input stops reading, if Input is Stoppable; otherwise
+// it returns nil, which never fires.
+func (sf *SubFlowDefinition) Stopped() <-chan struct{} {
+	return stoppedOf(sf.Input)
+}
+
 func (sf *SubFlowDefinition) transmit(inlet Input) {
-	for element := range sf.Out() {
-		inlet.In() <- element
-	}
-	close(inlet.In())
+	defer close(inlet.In())
+	forward(sf, inlet, nil)
 }

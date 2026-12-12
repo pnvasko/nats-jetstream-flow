@@ -69,6 +69,13 @@ type SplitByPredicateFlow struct {
 
 	wg       sync.WaitGroup // tracks in-flight worker tasks
 	closeOut sync.Once
+
+	// stopped is closed when stream exits; abandoned is closed when transmit gives up
+	// because the downstream stopped reading, which stops stream and the workers.
+	stopped       <-chan struct{}
+	markStopped   func()
+	abandoned     <-chan struct{}
+	markAbandoned func()
 }
 
 func NewSplitByPredicateFlow(
@@ -90,6 +97,8 @@ func NewSplitByPredicateFlow(
 	for _, opt := range opts {
 		opt(sf)
 	}
+	sf.stopped, sf.markStopped = newSignal()
+	sf.abandoned, sf.markAbandoned = newSignal()
 
 	pool, err := ants.NewMultiPoolWithFunc(
 		DefaultPoolSize,
@@ -141,6 +150,7 @@ func (sf *SplitByPredicateFlow) worker(im interface{}) {
 		}
 		select {
 		case sf.out <- out:
+		case <-sf.abandoned:
 		case <-taskCtx.Done():
 			sf.logger.Ctx(sf.ctx).Error("timeout/cancel forwarding to out",
 				zap.Error(taskCtx.Err()))
@@ -173,17 +183,20 @@ func (sf *SplitByPredicateFlow) To(sink Sink) {
 // be coordinated at a higher level — we do NOT silently swallow double-close.
 func (sf *SplitByPredicateFlow) transmit(target Input) {
 	defer close(target.In())
-	for element := range sf.Out() {
-		select {
-		case target.In() <- element:
-		case <-sf.ctx.Done():
-			return
-		}
+	if !forward(sf, target, sf.ctx.Done()) {
+		sf.markAbandoned()
 	}
+}
+
+// Stopped is closed once the flow no longer reads In(): its context was cancelled, its
+// input was closed, or its downstream stopped reading.
+func (sf *SplitByPredicateFlow) Stopped() <-chan struct{} {
+	return sf.stopped
 }
 
 func (sf *SplitByPredicateFlow) stream() {
 	defer func() {
+		sf.markStopped()
 		// Wait for all dispatched worker tasks to finish before closing out.
 		// This is what prevents "send on closed channel" panics.
 		sf.wg.Wait()
@@ -197,6 +210,8 @@ func (sf *SplitByPredicateFlow) stream() {
 	for {
 		select {
 		case <-sf.ctx.Done():
+			return
+		case <-sf.abandoned:
 			return
 		case element, ok := <-sf.in:
 			if !ok {

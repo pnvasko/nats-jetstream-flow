@@ -108,6 +108,11 @@ func (cs *ChanSink) AwaitCompletion(timeout time.Duration) error {
 	}
 }
 
+// Stopped is closed once the sink no longer reads In().
+func (cs *ChanSink) Stopped() <-chan struct{} {
+	return cs.done
+}
+
 func (cs *ChanSink) Name() string {
 	return "ChanSink"
 }
@@ -133,3 +138,4 @@ func (cs *ChanSink) forward() {
 }
 
 var _ Sink = (*ChanSink)(nil)
+var _ Stoppable = (*ChanSink)(nil)

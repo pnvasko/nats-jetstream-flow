@@ -206,6 +206,11 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 	return ss, nil
 }
 
+// Stopped is closed once the processing loop has exited and no longer reads In().
+func (ss *StreamSinkProducer[T]) Stopped() <-chan struct{} {
+	return ss.done
+}
+
 func (ss *StreamSinkProducer[T]) Name() string {
 	return ss.name
 }
@@ -452,3 +457,4 @@ LOOP:
 }
 
 var _ flow.Sink = (*StreamSinkProducer[flow.Message])(nil)
+var _ flow.Stoppable = (*StreamSinkProducer[flow.Message])(nil)

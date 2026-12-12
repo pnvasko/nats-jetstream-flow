@@ -10,6 +10,9 @@ import "time"
 type PassThrough struct {
 	in  chan any
 	out chan any
+	// stopped is closed when the downstream stops reading; the PassThrough then stops too.
+	stopped <-chan struct{}
+	stop    func()
 }
 
 // NewPassThrough returns a new PassThrough operator.
@@ -18,6 +21,7 @@ func NewPassThrough() *PassThrough {
 		in:  make(chan any),
 		out: make(chan any),
 	}
+	passThrough.stopped, passThrough.stop = newSignal()
 
 	// start processing stream elements
 	go passThrough.stream()
@@ -51,18 +55,37 @@ func (pt *PassThrough) In() chan<- any {
 	return pt.in
 }
 
+// Stopped is closed once the PassThrough stops reading its input because its downstream
+// stopped reading.
+func (pt *PassThrough) Stopped() <-chan struct{} {
+	return pt.stopped
+}
+
 func (pt *PassThrough) transmit(inlet Input) {
-	for element := range pt.Out() {
-		inlet.In() <- element
+	defer close(inlet.In())
+	if !forward(pt, inlet, nil) {
+		pt.stop()
 	}
-	close(inlet.In())
 }
 
 func (pt *PassThrough) stream() {
-	for element := range pt.in {
-		pt.out <- element
+	defer close(pt.out)
+	for {
+		select {
+		case <-pt.stopped:
+			return
+		case element, ok := <-pt.in:
+			if !ok {
+				return
+			}
+			select {
+			case pt.out <- element:
+			case <-pt.stopped:
+				return
+			}
+		}
 	}
-	close(pt.out)
 }
 
 var _ Flow = (*PassThrough)(nil)
+var _ Stoppable = (*PassThrough)(nil)

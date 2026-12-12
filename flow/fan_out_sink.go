@@ -172,6 +172,11 @@ func releaseTimeout(ctx context.Context) time.Duration {
 	return 2 * time.Second
 }
 
+// Stopped is closed once the processing loop has exited and no longer reads In().
+func (fos *FanOutSink[T]) Stopped() <-chan struct{} {
+	return fos.done
+}
+
 func (fos *FanOutSink[T]) Complete() error {
 	<-fos.ctx.Done()
 	return fos.ctx.Err()
@@ -252,3 +257,4 @@ func (fos *FanOutSink[T]) process(ctx context.Context) {
 }
 
 var _ Sink = (*FanOutSink[Message])(nil)
+var _ Stoppable = (*FanOutSink[Message])(nil)

@@ -14,6 +14,13 @@ type FanOutSlice[T any] struct {
 	errorsCh  chan error
 	convertFn func(any) ([]T, error)
 	logger    common.Logger
+
+	// stopped is closed when stream exits; abandoned is closed when transmit gives up
+	// (the downstream stopped reading, or a convert error), which stops stream.
+	stopped       <-chan struct{}
+	markStopped   func()
+	abandoned     <-chan struct{}
+	markAbandoned func()
 }
 
 func NewFanOutSlice[T any](ctx context.Context, convertFn func(any) ([]T, error), errorsCh chan error, logger common.Logger) *FanOutSlice[T] {
@@ -25,6 +32,8 @@ func NewFanOutSlice[T any](ctx context.Context, convertFn func(any) ([]T, error)
 		convertFn: convertFn,
 		logger:    logger,
 	}
+	passThrough.stopped, passThrough.markStopped = newSignal()
+	passThrough.abandoned, passThrough.markAbandoned = newSignal()
 	go passThrough.stream()
 	return passThrough
 }
@@ -64,20 +73,43 @@ func (pt *FanOutSlice[T]) Out() <-chan any {
 	return pt.out
 }
 
+// Stopped is closed once the FanOutSlice no longer reads In(): its context was cancelled,
+// its input was closed, or it gave up forwarding downstream.
+func (pt *FanOutSlice[T]) Stopped() <-chan struct{} {
+	return pt.stopped
+}
+
 func (pt *FanOutSlice[T]) transmit(inlet Input) {
 	defer close(inlet.In())
-	for element := range pt.Out() {
-		data, err := pt.convertFn(element)
-		if err != nil {
-			pt.logger.Ctx(pt.ctx).Sugar().Errorf("convert data error: %v", err)
-			pt.reportError(err)
-			return
-		}
-		for _, elm := range data {
-			select {
-			case <-pt.ctx.Done():
-				return
-			case inlet.In() <- elm:
+	if !pt.forwardSlices(inlet) {
+		pt.markAbandoned()
+	}
+}
+
+// forwardSlices converts each element and sends the parts to inlet. It returns true once
+// Out() is closed, and false if it had to stop early.
+func (pt *FanOutSlice[T]) forwardSlices(inlet Input) bool {
+	stopped := stoppedOf(inlet)
+	for {
+		select {
+		case <-pt.ctx.Done():
+			return false
+		case <-stopped:
+			return false
+		case element, ok := <-pt.Out():
+			if !ok {
+				return true
+			}
+			data, err := pt.convertFn(element)
+			if err != nil {
+				pt.logger.Ctx(pt.ctx).Sugar().Errorf("convert data error: %v", err)
+				pt.reportError(err)
+				return false
+			}
+			for _, elm := range data {
+				if !send(inlet, elm, pt.ctx.Done()) {
+					return false
+				}
 			}
 		}
 	}
@@ -87,9 +119,12 @@ func (pt *FanOutSlice[T]) transmit(inlet Input) {
 // closes out in either case so downstream readers always terminate.
 func (pt *FanOutSlice[T]) stream() {
 	defer close(pt.out)
+	defer pt.markStopped()
 	for {
 		select {
 		case <-pt.ctx.Done():
+			return
+		case <-pt.abandoned:
 			return
 		case element, ok := <-pt.in:
 			if !ok {
@@ -98,6 +133,8 @@ func (pt *FanOutSlice[T]) stream() {
 			select {
 			case <-pt.ctx.Done():
 				return
+			case <-pt.abandoned:
+				return
 			case pt.out <- element:
 			}
 		}
@@ -105,3 +142,4 @@ func (pt *FanOutSlice[T]) stream() {
 }
 
 var _ Flow = (*FanOutSlice[any])(nil)
+var _ Stoppable = (*FanOutSlice[any])(nil)
