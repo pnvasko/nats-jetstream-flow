@@ -393,22 +393,35 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 	}
 }
 
+// sleepWithContext waits retryWait, returning early with the context error if ctx ends or
+// the store is closed.
 func (m *ObjectStore[T, R]) sleepWithContext(ctx context.Context) error {
+	timer := time.NewTimer(m.retryWait)
+	defer timer.Stop()
 	select {
-	case <-time.After(m.retryWait):
+	case <-timer.C:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-m.Context().Done():
+		return m.Context().Err()
 	}
 }
 
+// Delete removes the object for params. It takes the same per-label lock as Update, Read and
+// Reset, so it waits for an in-flight read-modify-write on that label instead of landing in
+// the middle of it, and it does not block other labels.
 func (m *ObjectStore[T, R]) Delete(ctx context.Context, params *LabelParams) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	label, err := m.resolveLabel(params) // Use the new resolver
 	if err != nil {
 		return fmt.Errorf("failed to resolve label: %w", err) // Add context to the error
 	}
+	lm := m.getLabelMutex(label)
+	lm.mu.Lock()
+	defer func() {
+		lm.mu.Unlock()
+		m.releaseLabelMutex(label)
+	}()
 	return m.kv.Delete(ctx, label)
 }
 
