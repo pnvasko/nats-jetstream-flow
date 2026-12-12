@@ -51,8 +51,6 @@ go.opentelemetry.io/contrib/instrumentation/runtime v0.72.0 h1:rv8t3kKjyC2/9D99L
 go.opentelemetry.io/contrib/instrumentation/runtime v0.72.0/go.mod h1:ZzG+JmzLLvKzx6tMeLrw2l7F8ik2GeRZJALoPBqnM0c=
 go.opentelemetry.io/contrib/processors/minsev v0.17.0 h1:8Am2/je8uZLXKqXgMgKknKk72aG2bm3aa/npmSCNvhY=
 go.opentelemetry.io/contrib/processors/minsev v0.17.0/go.mod h1:sD5q0j6QoMiDTYws/ikKx60/yFFseDlxSIrInpd3Bew=
-go.opentelemetry.io/contrib/propagators/aws v1.48.0 h1:Xn0FjoZ8tBnKopEL3YT4tX6MdeJW4raJvNv+11bbPcs=
-go.opentelemetry.io/contrib/propagators/aws v1.48.0/go.mod h1:T8JYTV7gyluLrvuaN4v8f8G4+QgFAixHx9SkPAQGOAo=
 go.opentelemetry.io/otel v1.48.0 h1:+B+p9J2Mt8jNFzbQddQzBt5dcwIzjYZVeRE1pPaTI6Y=
 go.opentelemetry.io/otel v1.48.0/go.mod h1:eZOWPvdtyhR+5xJ4z53+JXD94Kb6ulSVbRYF5s3Ez9s=
 go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.23.0 h1:5WVp40k2fJHuc5BtNTgKk+EugKFT8Eg3lywFfCPI/nE=

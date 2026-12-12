@@ -11,7 +11,6 @@ require (
 	github.com/uptrace/opentelemetry-go-extra/otelzap v0.4.0
 	github.com/uptrace/uptrace-go v1.47.0
 	github.com/urfave/cli/v2 v2.27.7
-	go.opentelemetry.io/contrib/propagators/aws v1.48.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.uber.org/atomic v1.12.0

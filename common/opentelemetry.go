@@ -2,9 +2,9 @@ package common
 
 import (
 	"github.com/uptrace/uptrace-go/uptrace"
-	"go.opentelemetry.io/contrib/propagators/aws/xray"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.4.0"
 )
 
@@ -20,6 +20,13 @@ func InitOpentelemetry(cfg OtlpConfig) error {
 	uptrace.ConfigureOpentelemetry(options...)
 	var attributes []attribute.KeyValue
 	attributes = append(attributes, semconv.FaaSTriggerKey.String(cfg.Key()))
-	otel.SetTextMapPropagator(xray.Propagator{})
+	// W3C Trace Context and Baggage: the format the library already writes into NATS
+	// headers, and Uptrace's default. Set it here as well, because ConfigureOpentelemetry
+	// leaves the propagator unset when Uptrace is disabled or the DSN is invalid.
+	otel.SetTextMapPropagator(newTextMapPropagator())
 	return nil
+}
+
+func newTextMapPropagator() propagation.TextMapPropagator {
+	return propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 }
