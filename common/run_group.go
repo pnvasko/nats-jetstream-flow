@@ -74,7 +74,9 @@ func (g *RunGroup) Add(name string, execute func() error, interrupt func(error))
 
 // Run starts every actor and blocks until the first one returns (or baseCtx is done, or a
 // system signal arrives when enabled). It then calls every actor's interrupt and waits, up
-// to stopTimeout, for every execute to return. Only one Run may be active at a time.
+// to stopTimeout, for every interrupt and every execute to return. Only one Run may be
+// active at a time. If stopTimeout expires, Run returns an error wrapping
+// context.DeadlineExceeded; the callbacks still running are left behind.
 func (g *RunGroup) Run(baseCtx context.Context) error {
 	g.mu.Lock()
 	if g.started {
@@ -135,18 +137,24 @@ func (g *RunGroup) Run(baseCtx context.Context) error {
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), g.stopTimeout)
 	defer stopCancel()
 
+	var interruptWG sync.WaitGroup
 	for _, a := range actors {
-		go a.interrupt(err)
+		interruptWG.Add(1)
+		go func(a actor) {
+			defer interruptWG.Done()
+			a.interrupt(err)
+		}(a)
 	}
 
-	// Join the actors themselves, not just their interrupt callbacks.
-	executeDone := make(chan struct{})
+	// Join both the interrupt callbacks and the actors themselves.
+	stopped := make(chan struct{})
 	go func() {
+		interruptWG.Wait()
 		executeWG.Wait()
-		close(executeDone)
+		close(stopped)
 	}()
 	select {
-	case <-executeDone:
+	case <-stopped:
 		return err
 	case <-stopCtx.Done():
 		return errors.Join(err, fmt.Errorf("actors did not stop within %s: %w", g.stopTimeout, stopCtx.Err()))

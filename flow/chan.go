@@ -94,23 +94,17 @@ func (cs *ChanSink) Close(ctx context.Context) error {
 	}
 }
 
-// AwaitCompletion waits until the sink has stopped, or until nothing is left buffered.
+// AwaitCompletion waits until the sink has stopped: In() was closed and every element was
+// forwarded to Out(), or the sink was cancelled or closed. Empty buffers alone do not count,
+// since an open sink can still receive more input.
 func (cs *ChanSink) AwaitCompletion(timeout time.Duration) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if len(cs.in) == 0 && len(cs.out) == 0 {
-			return nil
-		}
-		select {
-		case <-cs.done:
-			return nil
-		case <-timer.C:
-			return fmt.Errorf("timeout waiting for channel to empty")
-		case <-ticker.C:
-		}
+	select {
+	case <-cs.done:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("chan sink: timeout after %s waiting for completion", timeout)
 	}
 }
 

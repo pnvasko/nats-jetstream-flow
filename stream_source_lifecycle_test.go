@@ -93,8 +93,10 @@ func TestStreamSourceStopsOnRunContext(t *testing.T) {
 	require.NoError(t, ss.RunCtx(runCtx))
 	cancelRun()
 
-	requireClosed(t, ss.Out())
 	require.NoError(t, ss.AwaitCompletion(3*time.Second))
+	// Completion must mean fully stopped, including the worker pool.
+	require.True(t, ss.pool.IsClosed(), "the pool must be released before completion is signalled")
+	requireClosed(t, ss.Out())
 }
 
 func TestStreamSourceCloseWithoutRun(t *testing.T) {

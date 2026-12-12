@@ -558,15 +558,16 @@ func (ss *StreamSource[T]) process(ctx context.Context, cancelProcess context.Ca
 	ss.finish()
 }
 
-// finish closes Out() and done, and releases the worker pool. It runs once, after no worker
-// can send on Out() any more.
+// finish releases the worker pool, then closes Out() and done. It runs once, after no worker
+// can send on Out() any more. The pool is released first so that anyone woken by done
+// (Close, AwaitCompletion) sees a fully stopped source.
 func (ss *StreamSource[T]) finish() {
 	ss.finishOne.Do(func() {
-		close(ss.out)
-		close(ss.done)
 		if err := ss.pool.ReleaseTimeout(2 * time.Second); err != nil {
 			ss.logger.Ctx(ss.ctx).Warn("stream source pool release", zap.Error(err), zap.String("stream_source", ss.name))
 		}
+		close(ss.out)
+		close(ss.done)
 	})
 }
 

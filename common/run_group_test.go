@@ -105,3 +105,29 @@ func TestRunGroupStopTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), time.Second)
 }
+
+func TestRunGroupWaitsForInterrupts(t *testing.T) {
+	rg, err := NewRunGroup(WithSystemInterrupt(false), WithStopTimeout(2*time.Second))
+	require.NoError(t, err)
+
+	var interruptFinished atomic.Bool
+	require.NoError(t, rg.Add("done", func() error { return nil }, func(error) {
+		time.Sleep(100 * time.Millisecond) // e.g. flushing or closing a connection
+		interruptFinished.Store(true)
+	}))
+
+	require.NoError(t, rg.Run(context.Background()))
+	require.True(t, interruptFinished.Load(), "Run must not return while an interrupt callback is still running")
+}
+
+func TestRunGroupStopTimeoutCoversInterrupts(t *testing.T) {
+	rg, err := NewRunGroup(WithSystemInterrupt(false), WithStopTimeout(100*time.Millisecond))
+	require.NoError(t, err)
+	hang := make(chan struct{})
+	defer close(hang)
+	require.NoError(t, rg.Add("done", func() error { return nil }, func(error) { <-hang }))
+
+	start := time.Now()
+	require.ErrorIs(t, rg.Run(context.Background()), context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+}

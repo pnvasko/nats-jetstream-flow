@@ -61,3 +61,15 @@ func TestChanSinkClose(t *testing.T) {
 	require.NoError(t, sink.Close(ctx))
 	drain(t, sink.Out())
 }
+
+func TestChanSinkAwaitCompletionWaitsForEOF(t *testing.T) {
+	sink := NewChanSink(context.Background())
+
+	// Open and momentarily empty is not complete.
+	require.Error(t, sink.AwaitCompletion(50*time.Millisecond), "an open sink with empty buffers must not report completion")
+
+	sink.In() <- "late"
+	close(sink.In())
+	require.Equal(t, []any{"late"}, drain(t, sink.Out()))
+	require.NoError(t, sink.AwaitCompletion(time.Second))
+}
