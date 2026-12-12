@@ -21,6 +21,7 @@ exports:
   - LabelParams
   - Mutex
   - NewMutex
+  - CreateMutexBucket
   - WaitGroup
   - NewWaitGroup
   - Limiter
@@ -86,15 +87,16 @@ type Object interface {
 ## Mutex
 
 ```go
-kv, _ := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "locks", TTL: 30 * time.Second})
+kv, _ := coordination.CreateMutexBucket(ctx, js, "locks", 30*time.Second)
 m, err := coordination.NewMutex(kv, "job-42", 10*time.Second, 5, 0, logger)
 if err := m.Lock(ctx); err != nil { … }   // waits while another instance holds it
 defer m.Unlock(ctx)
 ```
 
 - The bucket must have a TTL (`ErrKvBucketNoTTL` otherwise): it is the lease, and it frees the lock if the holder crashes.
+- `CreateMutexBucket` creates such a bucket, or opens an existing one. On NATS 2.11+ it also turns on limit markers (`LimitMarkerTTL`), so an expired lock is announced to waiting `Lock` calls at once instead of on their next poll (up to about 2s later).
 - `Lock` waits until the lock is free, and wakes as soon as the holder releases it. Only `ctx` bounds the wait. `maxRetries` counts lost races for a released lock (`ErrMaxRetriesExceeded`). While held, the lease is renewed every `renewalInterval`.
-- `TryLock(ctx, 0)` returns `ErrLockAlreadyHeldByOther` at once if the lock is taken. `TryLock(ctx, ttl)` takes a fixed, unrenewed lease of `ttl`. That needs a bucket with `LimitMarkerTTL` (NATS 2.11+).
+- `TryLock(ctx, 0)` returns `ErrLockAlreadyHeldByOther` at once if the lock is taken. `TryLock(ctx, ttl)` takes a fixed, unrenewed lease of `ttl`. That needs a bucket with `LimitMarkerTTL` (NATS 2.11+), such as one from `CreateMutexBucket`.
 - If renewal fails, the instance stops treating the lock as held. Check `IsAcquired()` before work that must stay exclusive.
 
 ## WaitGroup
