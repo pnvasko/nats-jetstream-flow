@@ -37,6 +37,7 @@ If you are building a distributed system in Go and are using NATS JetStream, thi
 -   **`coordination/Mutex`:** A distributed lock on a JetStream KV key, with lease renewal (`Lock`) or a fixed lease (`TryLock`).
 -   **`coordination/WaitGroup`:** A distributed wait group (`Add`, `Done`, `Wait`) keyed by group ID.
 -   **Root package (`nats_jetstream_flow`):** JetStream integration for flows:
+    -   `Connect` / `ConnectionConfig`: connects to NATS (credentials file, TLS, reconnect and ping settings) and opens JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors.
     -   `StreamSource`: a pull consumer that decodes messages into `flow.MessageData` and acks, nacks (with configurable delay, see `Delay`) or terminates them as downstream stages report back.
     -   `StreamSinkProducer`: publishes flow messages to a JetStream stream.
     -   `StreamConfig` / `ConsumerConfig`: functional options for stream and consumer setup.
