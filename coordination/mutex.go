@@ -528,9 +528,12 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 					m.mu.Unlock()
 					return
 				}
-				if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyExists) {
+				// A revision conflict means another writer (or a delete) moved the key on, so
+				// the lock is lost. nats.go reports it as ErrKeyExists today; check the server's
+				// wrong-last-sequence code too, as Unlock does, so this never depends on that mapping.
+				if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyExists) || isJSWrongLastSequence(err) {
 					errMsg := "key not found"
-					if errors.Is(err, jetstream.ErrKeyExists) {
+					if !errors.Is(err, jetstream.ErrKeyNotFound) {
 						errMsg = "revision mismatch"
 					}
 					l.Warnf("Renewal failed for key '%s': Lock lost (%s on update from %d, instance %s). Stopping renewal.", m.key, errMsg, currentRevision, m.idString)
