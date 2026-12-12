@@ -19,9 +19,13 @@ type WaitGroup struct {
 	cancel context.CancelFunc
 	ctxMu  sync.RWMutex
 
-	mu sync.Mutex // Protects RMW cycle within a single client instance
-	js jetstream.JetStream
-	kv jetstream.KeyValue
+	// mu is held for reading by Add, Close, Scope and Bucket and for writing by Delete, which
+	// removes the whole bucket. Operations on one group are serialised by groups instead,
+	// so unrelated groups never wait for each other.
+	mu     sync.RWMutex
+	groups keyedMutex
+	js     jetstream.JetStream
+	kv     jetstream.KeyValue
 
 	// jetstream.Stream
 
@@ -94,15 +98,15 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 }
 
 func (w *WaitGroup) Scope() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 
 	return w.scope
 }
 
 func (w *WaitGroup) Bucket() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 
 	return w.bucketName
 }
@@ -122,8 +126,9 @@ func (w *WaitGroup) Add(ctx context.Context, groupId string, delta int) error {
 		return fmt.Errorf("group name cannot be empty")
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	defer w.groups.Lock(groupId)()
 
 	var lastErr error
 
@@ -146,10 +151,15 @@ func (w *WaitGroup) Add(ctx context.Context, groupId string, delta int) error {
 			return nil
 		}
 		if isJSWrongLastSequence(updateErr) {
+			timer := time.NewTimer(w.retryWait)
 			select {
-			case <-time.After(w.retryWait):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 				return ctx.Err()
+			case <-w.Context().Done():
+				timer.Stop()
+				return w.Context().Err()
 			}
 			continue
 		}
@@ -276,12 +286,12 @@ func (w *WaitGroup) Shutdown() {
 
 // Close removes the state of one group from the bucket.
 func (w *WaitGroup) Close(ctx context.Context, groupId string) error {
-	w.mu.Lock() // Ensure no other operations are mid-RMW
-	defer w.mu.Unlock()
-
 	if groupId == "" {
 		return fmt.Errorf("group name cannot be empty")
 	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	defer w.groups.Lock(groupId)() // wait for an Add on this group that is mid-RMW
 
 	// Use Purge to remove the key, ignoring not found errors
 	err := w.kv.Purge(ctx, groupId)
@@ -324,13 +334,11 @@ func (w *WaitGroup) getState(ctx context.Context, groupId string) (int, uint64, 
 	entry, err := w.kv.Get(ctx, groupId)
 
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyDeleted) {
-			fmt.Println("getState.ErrKeyDeleted: ", err)
-		}
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			// Key not found: Initialize state. Revision is 0 for Create.
-			// try get revision from history
-			// getRevisionFromHistory
+		// A group whose key is absent, deleted or purged has nothing outstanding, as Wait
+		// also treats it. nats.go reports a deleted key as ErrKeyNotFound from Get today;
+		// ErrKeyDeleted is accepted too. Revision 0 makes Add use Create, which also
+		// replaces a delete marker.
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
 			return 0, 0, nil
 		}
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
