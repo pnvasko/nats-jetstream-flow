@@ -49,7 +49,6 @@ type Mutex struct {
 	// may have expired on the server and been taken by another instance.
 	leaseUntil time.Time
 
-	rng    *rand.Rand
 	logger common.Logger
 }
 
@@ -98,10 +97,7 @@ func NewMutex(kv jetstream.KeyValue, key string, renewalInterval time.Duration, 
 		renewalInterval: renewalInterval,
 		maxRetries:      maxRetries,
 		maxLockDuration: maxLockDuration,
-		// Using a mutex to protect rng if it were used by multiple goroutines concurrently.
-		// For now, it's primarily used in Lock, so this is mostly defensive.
-		rng:    rand.New(rand.NewSource(time.Now().UnixNano())),
-		logger: logger,
+		logger:          logger,
 	}, nil
 }
 
@@ -309,16 +305,13 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				timer.Reset(0)
 			} else {
 				backoff = minDuration(backoff*2, maxBackoff)
-				jitter := time.Duration(float64(backoff) * (m.rng.Float64()*0.4 - 0.2))
+				// The package-level generator is safe for concurrent Lock calls on one instance.
+				jitter := time.Duration(float64(backoff) * (rand.Float64()*0.4 - 0.2))
 				nextTry := backoff + jitter
 				if nextTry <= 0 {
 					nextTry = time.Millisecond * 10 // Ensure a minimum delay
 				}
 				timer.Reset(nextTry)
-				// jitterFactor := time.Duration(m.rng.Int63n(int64(backoff) + 1))
-				//if jitterFactor <= 0 {
-				//	jitterFactor = 10 * time.Millisecond
-				//}
 				l.Debugf("Retrying lock acquisition for key '%s' after %v (attempt %d/%d, instance %s)",
 					m.key, nextTry, retryCount, m.maxRetries, m.idString)
 			}
