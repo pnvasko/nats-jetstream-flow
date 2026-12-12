@@ -30,10 +30,14 @@ func CloseDeferred[T any](ctx context.Context, in chan T) {
 	}
 }
 
+// ReadSlice collects values from ch until it is closed or ctx is done, returning
+// what was read so far.
 func ReadSlice[T any](ctx context.Context, ch <-chan any) []T {
 	var result []T
 	for {
 		select {
+		case <-ctx.Done():
+			return result
 		case v, ok := <-ch:
 			if !ok {
 				fmt.Println("readSlice chan close.")

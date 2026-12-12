@@ -39,8 +39,20 @@ func (pt *FanOutSlice[T]) To(sink Sink) {
 	err := sink.AwaitCompletion(60 * time.Second)
 	if err != nil {
 		pt.logger.Ctx(pt.ctx).Error("sink completion timeout", zap.Error(err))
-		pt.errorsCh <- err
+		pt.reportError(err)
 		return
+	}
+}
+
+// reportError delivers err to errorsCh without blocking shutdown: a nil channel is
+// skipped, and an unread channel is abandoned once the context is cancelled.
+func (pt *FanOutSlice[T]) reportError(err error) {
+	if pt.errorsCh == nil {
+		return
+	}
+	select {
+	case pt.errorsCh <- err:
+	case <-pt.ctx.Done():
 	}
 }
 
@@ -58,7 +70,7 @@ func (pt *FanOutSlice[T]) transmit(inlet Input) {
 		data, err := pt.convertFn(element)
 		if err != nil {
 			pt.logger.Ctx(pt.ctx).Sugar().Errorf("convert data error: %v", err)
-			pt.errorsCh <- err
+			pt.reportError(err)
 			return
 		}
 		for _, elm := range data {
@@ -71,15 +83,25 @@ func (pt *FanOutSlice[T]) transmit(inlet Input) {
 	}
 }
 
+// stream forwards in to out until in is closed or the context is cancelled, and
+// closes out in either case so downstream readers always terminate.
 func (pt *FanOutSlice[T]) stream() {
-	for element := range pt.in {
+	defer close(pt.out)
+	for {
 		select {
 		case <-pt.ctx.Done():
 			return
-		case pt.out <- element:
+		case element, ok := <-pt.in:
+			if !ok {
+				return
+			}
+			select {
+			case <-pt.ctx.Done():
+				return
+			case pt.out <- element:
+			}
 		}
 	}
-	close(pt.out)
 }
 
 var _ Flow = (*FanOutSlice[any])(nil)
