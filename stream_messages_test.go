@@ -480,3 +480,58 @@ func TestMessageMarshalUnmarshal(t *testing.T) {
 	assert.Equal(t, testMetadataValue, msg1.GetMessageMetadata(testMetadataKey))
 	assert.Equal(t, msg.Payload(), msg1.Payload())
 }
+
+func TestMessageDoneIsPerMessage(t *testing.T) {
+	first, err := NewMessage("first", []byte("1"))
+	require.NoError(t, err)
+	second, err := NewMessage("second", []byte("2"))
+	require.NoError(t, err)
+
+	firstDone := first.Done()
+	secondDone := second.Done()
+
+	require.True(t, second.Ack())
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("second.Done() must close when second is acked")
+	}
+	select {
+	case <-firstDone:
+		t.Fatal("first.Done() must stay open when only second is acked")
+	default:
+	}
+
+	require.True(t, first.Nack())
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first.Done() must close when first is nacked")
+	}
+}
+
+func TestMessageDoneAfterAck(t *testing.T) {
+	msg, err := NewMessage("late", []byte("x"))
+	require.NoError(t, err)
+	require.True(t, msg.Ack())
+	select {
+	case <-msg.Done():
+	default:
+		t.Fatal("Done() requested after Ack must already be closed")
+	}
+}
+
+func TestMessageWithAckSentTypeClosesChannels(t *testing.T) {
+	msg, err := NewMessage("pre-acked", []byte("x"), WithAckSentType(Ack))
+	require.NoError(t, err)
+	select {
+	case <-msg.Acked():
+	default:
+		t.Fatal("Acked() must be closed for a message created as acked")
+	}
+	select {
+	case <-msg.Done():
+	default:
+		t.Fatal("Done() must be closed for a message created as acked")
+	}
+}

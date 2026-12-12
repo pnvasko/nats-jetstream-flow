@@ -169,6 +169,7 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 	}
 
 	var watcher jetstream.KeyWatcher
+	var sawInitialValue bool
 	defer func() {
 		if watcher != nil {
 			if err := watcher.Stop(); err != nil { // Best effort stop
@@ -181,9 +182,24 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 		}
 	}()
 
+	sleep := func() error {
+		select {
+		case <-time.After(w.retryWait):
+			return nil
+		case <-w.Context().Done():
+			return w.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	for {
 		if watcher == nil {
-			watcher, err = w.kv.Watch(w.ctx, groupId, jetstream.UpdatesOnly())
+			// Watch without UpdatesOnly: the watcher first delivers the key's current value
+			// (or nothing if it is absent), then a nil marker, then live updates. Starting from
+			// the current value closes the gap between the Get above and the watch, and also
+			// re-reads the state whenever the watcher has to be recreated.
+			watcher, err = w.kv.Watch(w.ctx, groupId)
 			if err != nil {
 				select {
 				case <-w.Context().Done():
@@ -193,22 +209,45 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 				default:
 				}
 				if errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrKeyNotFound) {
-					time.Sleep(w.retryWait)
+					if err := sleep(); err != nil {
+						return err
+					}
 					continue
 				}
 				return fmt.Errorf("failed to watch WaitGroup state for '%s': %s", groupId, err.Error())
 			}
+			sawInitialValue = false
 		}
 		select {
 		case update, ok := <-watcher.Updates():
 			if !ok {
 				w.logger.Ctx(ctx).Sugar().Warnf("Wait [%s]: Watcher updates channel closed unexpectedly.", groupId)
-				time.Sleep(w.retryWait)
+				_ = watcher.Stop()
 				watcher = nil
+				if err := sleep(); err != nil {
+					return err
+				}
 				continue
 			}
-			w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: Watcher received update: Op=%s, Rev=%d. Looping to retry Wait.", groupId, update.Operation(), update.Value())
-			if string(update.Value()) == "0" {
+			if update == nil {
+				// End of initial values. If none was delivered the key is absent, which
+				// getState treats as zero.
+				if !sawInitialValue {
+					return nil
+				}
+				continue
+			}
+			sawInitialValue = true
+			if op := update.Operation(); op == jetstream.KeyValueDelete || op == jetstream.KeyValuePurge {
+				w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: group state removed (Op=%s); treating as zero.", groupId, op)
+				return nil
+			}
+			value, parseErr := strconv.Atoi(string(update.Value()))
+			if parseErr != nil {
+				return fmt.Errorf("failed to parse value for wait group '%s': %w", groupId, parseErr)
+			}
+			w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: Watcher received update: Op=%s, Rev=%d, Value=%d.", groupId, update.Operation(), update.Revision(), value)
+			if value == 0 {
 				return nil
 			}
 			continue

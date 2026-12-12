@@ -504,7 +504,7 @@ func (m *ObjectStore[T, R]) getNewValue(ctx context.Context, label string, value
 		obj := &proto.BaseMetric{}
 		baseMetricErr := obj.UnmarshalVT(entryValue)
 		if baseMetricErr != nil {
-			fmt.Printf("baseMetricErr: %s, %w\n", label, baseMetricErr)
+			fmt.Printf("baseMetricErr: %s, %v\n", label, baseMetricErr)
 		} else {
 			fmt.Printf("it is BaseMetric:%s, %+v\n", label, obj)
 		}

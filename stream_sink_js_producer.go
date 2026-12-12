@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -81,6 +82,7 @@ type StreamSinkProducer[T flow.Message] struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+	started   atomic.Bool
 
 	config *StreamSinkConfig
 	stream jetstream.Stream
@@ -198,6 +200,9 @@ func (ss *StreamSinkProducer[T]) Run() error {
 }
 
 func (ss *StreamSinkProducer[T]) RunCtx(ctx context.Context) error {
+	if !ss.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("stream sink %q is already running", ss.name)
+	}
 	go ss.process(ctx)
 	return nil
 }
@@ -215,7 +220,21 @@ func (ss *StreamSinkProducer[T]) AwaitCompletion(timeout time.Duration) error {
 	}
 }
 
+// Close stops the sink from taking new input, then waits until the processing loop has
+// exited and every submitted consume/complete task has finished, or until ctx is done.
 func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
+	ss.closeOnce.Do(func() { ss.cancel() })
+
+	// Wait for the processing loop first: once it has exited nothing calls wg.Add,
+	// so waiting on wg afterwards is safe.
+	if ss.started.Load() {
+		select {
+		case <-ss.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	waitChan := make(chan struct{})
 	go func() {
 		ss.wg.Wait()
@@ -223,13 +242,10 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 	}()
 
 	select {
-	case <-ctx.Done():
-		ss.closeOnce.Do(func() { ss.cancel() })
-		return ctx.Err()
 	case <-waitChan:
-		<-ss.done
-		ss.closeOnce.Do(func() { ss.cancel() })
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -269,6 +285,7 @@ LOOP:
 				futures = append(futures, future)
 				ss.wg.Add(1)
 				if err := ss.consumePool.Invoke(future); err != nil {
+					ss.wg.Done()
 					ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input message", zap.Error(err))
 					future.CloseInner()
 					return
@@ -282,6 +299,7 @@ LOOP:
 					flowMsg := flow.NewMessages(message)
 					ss.wg.Add(1)
 					if err := ss.completePool.Invoke(flowMsg); err != nil {
+						ss.wg.Done()
 						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
 						return
 					}
@@ -307,6 +325,7 @@ LOOP:
 					futures = append(futures, future)
 					ss.wg.Add(1)
 					if err := ss.consumePool.Invoke(future); err != nil {
+						ss.wg.Done()
 						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
 						future.CloseInner()
 						return
@@ -321,6 +340,7 @@ LOOP:
 					}
 					ss.wg.Add(1)
 					if err := ss.completePool.Invoke(completeMessage); err != nil {
+						ss.wg.Done()
 						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
 						return
 					}

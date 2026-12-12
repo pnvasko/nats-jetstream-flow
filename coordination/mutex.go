@@ -281,10 +281,13 @@ func (m *Mutex) Lock(ctx context.Context) error {
 }
 
 // Unlock releases the acquired lock.
-// It will attempt to delete the key from the KV store using the stored revision.
-// If the key is not found or the revision mismatches, it logs a warning.
-// Returns ErrLockLost if the lock was already lost (e.g., due to expiration or another instance stealing it).
-
+// It stops lease renewal, then deletes the key if it still holds this instance's ID,
+// retrying on revision conflicts up to maxRetries times (0 = until ctx is done).
+// After Unlock returns, this instance no longer considers the lock held, whatever the result.
+// Returns nil if the key was deleted or was already gone.
+// Returns ErrLockLost if another instance owns the key.
+// Returns an error wrapping ErrMaxRetriesExceeded, a context error, or the NATS error
+// if the key could not be deleted; it then expires through the bucket TTL.
 func (m *Mutex) Unlock(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.acquired {
@@ -321,54 +324,70 @@ func (m *Mutex) Unlock(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var attempts int
-	for attempts = 0; attempts < m.maxRetries; attempts++ {
+	// Renewal has been stopped above, so from here on this instance no longer maintains the
+	// lease. Whatever the outcome of the delete, local state must say "not held": if the
+	// delete fails, the key expires through the bucket TTL.
+	defer func() {
+		m.acquired = false
+		m.lockRevision = 0
+	}()
+
+	// maxRetries == 0 means unlimited, as for Lock; the loop is then bounded by ctx.
+	backoff := 10 * time.Millisecond
+	var lastErr error
+	for attempt := 1; m.maxRetries == 0 || attempt <= m.maxRetries; attempt++ {
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			return fmt.Errorf("unlock of key '%s' interrupted after %d attempts: %w", m.key, attempt-1, ctxErr)
+		}
+
 		entry, getErr := m.kv.Get(ctx, m.key)
 		if getErr != nil {
 			if errors.Is(getErr, jetstream.ErrKeyNotFound) {
-				l.Warn("already gone; call it unlocked.")
-				m.acquired = false
-				m.lockRevision = 0
+				l.Sugar().Debugf("Unlock for key '%s' found it already gone (instance %s)", m.key, m.idString)
 				return nil
 			}
 			l.Error("failed get mutex key before delete", zap.Error(getErr))
-			return getErr
+			return fmt.Errorf("unlock of key '%s': get failed: %w", m.key, getErr)
 		}
 
 		if !bytes.Equal(entry.Value(), m.id) {
-			l.Error("someone else owns it now")
-			m.acquired = false
-			m.lockRevision = 0
+			l.Warn("unlock: lock is owned by another instance", zap.String("key", m.key), zap.String("id", m.idString))
 			return ErrLockLost
 		}
 
-		if err := m.kv.Delete(ctx, m.key, jetstream.LastRevision(entry.Revision())); err != nil {
-			if errors.Is(err, jetstream.ErrKeyExists) {
-				l.Warn("unlock failed, wrong last revision",
-					zap.Error(err),
-					zap.String("key", m.key),
-					zap.String("id", m.idString),
-					zap.Uint64("revision.current", currentRevision),
-					zap.Uint64("revision.entry", entry.Revision()),
-				)
-				continue
-			}
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
-				l.Sugar().Warnf("Unlock for key '%s' found key already deleted (or expired) (instance %s)", m.key, m.idString)
-				break
-			}
-			l.Error("failed delete mutex error", zap.Error(err))
-			continue
-		} else {
+		err := m.kv.Delete(ctx, m.key, jetstream.LastRevision(entry.Revision()))
+		if err == nil {
 			l.Sugar().Debugf("successfully unlocked key '%s' (instance %s)", m.key, m.idString)
-			m.acquired = false
-			m.lockRevision = 0
 			return nil
 		}
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			l.Sugar().Debugf("Unlock for key '%s' found it already deleted or expired (instance %s)", m.key, m.idString)
+			return nil
+		}
+		if !errors.Is(err, jetstream.ErrKeyExists) && !isJSWrongLastSequence(err) {
+			l.Error("failed delete mutex key", zap.Error(err))
+			return fmt.Errorf("unlock of key '%s': delete failed: %w", m.key, err)
+		}
+
+		// Revision moved between Get and Delete (e.g. a renewal that was already in flight):
+		// re-read and try again.
+		lastErr = err
+		l.Warn("unlock failed, wrong last revision; retrying",
+			zap.Error(err),
+			zap.String("key", m.key),
+			zap.String("id", m.idString),
+			zap.Uint64("revision.current", currentRevision),
+			zap.Uint64("revision.entry", entry.Revision()),
+			zap.Int("attempt", attempt),
+		)
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+		backoff = minDuration(backoff*2, 500*time.Millisecond)
 	}
 
-	l.Sugar().Debugf("failed unlocked mutex key '%s' (instance %s) after %d attempts", m.key, m.idString, attempts)
-	return nil
+	return fmt.Errorf("unlock of key '%s' failed after %d attempts: %w", m.key, m.maxRetries, errors.Join(ErrMaxRetriesExceeded, lastErr))
 }
 
 func (m *Mutex) CancelRenewal() error {

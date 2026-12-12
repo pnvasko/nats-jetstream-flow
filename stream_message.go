@@ -18,9 +18,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-var doneOnce sync.Once
-var doneChan chan struct{}
-
 var closedchan = func() chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
@@ -45,6 +42,8 @@ type Message struct {
 	ack chan struct{}
 	// noACk is closed when negative acknowledge is received.
 	noAck chan struct{}
+	// done is closed when either an acknowledgement or a negative acknowledgement is sent.
+	done chan struct{}
 
 	mu sync.Mutex
 
@@ -71,6 +70,7 @@ func NewMessage(uuid string, payload []byte, opts ...MessageOption) (*Message, e
 		payload:  payload,
 		ack:      make(chan struct{}),
 		noAck:    make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -78,6 +78,7 @@ func NewMessage(uuid string, payload []byte, opts ...MessageOption) (*Message, e
 			return nil, err
 		}
 	}
+	msg.syncAckChannels()
 
 	return msg, nil
 }
@@ -142,8 +143,13 @@ func (m *Message) Unmarshal(rawData []byte) error {
 	}
 
 	m.payload = payloadBytesValue.Value
+
+	m.ackMutex.Lock()
+	m.ackSentType = NoAckSent
 	m.ack = make(chan struct{})
 	m.noAck = make(chan struct{})
+	m.done = make(chan struct{})
+	m.ackMutex.Unlock()
 
 	return nil
 }
@@ -186,6 +192,7 @@ func (m *Message) Ack() bool {
 	} else {
 		close(m.ack)
 	}
+	m.closeDoneLocked()
 
 	return true
 }
@@ -213,6 +220,7 @@ func (m *Message) Nack() bool {
 	} else {
 		close(m.noAck)
 	}
+	m.closeDoneLocked()
 
 	return true
 }
@@ -246,22 +254,45 @@ func (m *Message) Nacked() <-chan struct{} {
 	return m.noAck
 }
 
+// Done returns a channel which is closed when this message is either acknowledged or
+// negatively acknowledged.
 func (m *Message) Done() <-chan struct{} {
 	m.ackMutex.Lock()
 	defer m.ackMutex.Unlock()
 
-	doneOnce.Do(func() {
-		doneChan = make(chan struct{})
-		go func() {
-			select {
-			case <-m.Acked():
-			case <-m.Nacked():
-			}
-			close(doneChan)
-		}()
-	})
+	if m.done == nil {
+		if m.ackSentType != NoAckSent {
+			m.done = closedchan
+		} else {
+			m.done = make(chan struct{})
+		}
+	}
+	return m.done
+}
 
-	return doneChan
+// closeDoneLocked closes the done channel. The caller must hold ackMutex and must have
+// just moved ackSentType away from NoAckSent.
+func (m *Message) closeDoneLocked() {
+	if m.done == nil {
+		m.done = closedchan
+		return
+	}
+	close(m.done)
+}
+
+// syncAckChannels makes the ack channels agree with an ackSentType set by an option.
+func (m *Message) syncAckChannels() {
+	m.ackMutex.Lock()
+	defer m.ackMutex.Unlock()
+
+	switch m.ackSentType {
+	case Ack:
+		close(m.ack)
+		close(m.done)
+	case Nack:
+		close(m.noAck)
+		close(m.done)
+	}
 }
 
 func (m *Message) Uuid() string {

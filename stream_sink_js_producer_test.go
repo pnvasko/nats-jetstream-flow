@@ -6,9 +6,7 @@ import (
 	"github.com/pnvasko/nats-jetstream-flow/flow"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sys/unix"
-	"os"
-	"os/signal"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -28,7 +26,7 @@ func TestStreamSinkProducerWithRealNATS(t *testing.T) {
 	require.NotNil(t, tracer)
 	testStreamName := "test_stream_01"
 	testStreamSubjects := []string{"test.subject.>"}
-	testCleanupTtl := 20 * time.Second
+	testCleanupTtl := 5 * time.Minute
 
 	var streamOpts []StreamConfigOption
 	streamOpts = append(streamOpts, WithCleanupTtl(testCleanupTtl))
@@ -49,10 +47,12 @@ func TestStreamSinkProducerWithRealNATS(t *testing.T) {
 		// return BaseJsProducerFunction(ctx, js, future, tracer, logger)
 	}
 
-	jsCompletionFunction := func(ctx context.Context, future *flow.Future[*Message]) error {
-		fmt.Printf("jsProducerFunction:  %+v\n", future)
+	var completions atomic.Int32
+	completed := make(chan struct{}, 8)
+	jsCompletionFunction := func(ctx context.Context, messages *flow.Messages) error {
+		completions.Add(1)
+		completed <- struct{}{}
 		return nil
-		// return BaseJsProducerFunction(ctx, js, future, tracer, logger)
 	}
 
 	sink, err := NewStreamSinkProducer[*Message](baseCtx,
@@ -98,11 +98,54 @@ func TestStreamSinkProducerWithRealNATS(t *testing.T) {
 			To(sink)
 	}()
 
-	term := make(chan os.Signal, 32)
-	signal.Notify(term, os.Interrupt, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM)
+	// One single message and one batch were sent: expect two completions.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-completed:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for completion %d, got %d", i+1, completions.Load())
+		}
+	}
 	select {
-	case <-term:
-		baseCancel()
-		return
+	case <-originalMsg.Acked():
+	default:
+		t.Fatal("original message must be acked after a successful batch")
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	require.NoError(t, sink.Close(closeCtx))
+	require.NoError(t, sink.AwaitCompletion(time.Second))
+}
+
+func TestStreamSinkProducerCloseReturns(t *testing.T) {
+	baseCtx, logger, nc, js, err := getJS(t)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	tracer := trace.NewNoopTracerProvider().Tracer("test.stream_sink_producer.close")
+	streamConfig, err := NewStreamConfig("test_stream_close_01", []string{"test.close.>"}, WithCleanupTtl(5*time.Minute))
+	require.NoError(t, err)
+	sinkConfig, err := NewStreamSinkConfig(streamConfig)
+	require.NoError(t, err)
+
+	noop := func(context.Context, *flow.Future[*Message]) error { return nil }
+	noopComplete := func(context.Context, *flow.Messages) error { return nil }
+
+	for _, run := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started=%v", run), func(t *testing.T) {
+			sink, err := NewStreamSinkProducer[*Message](baseCtx, "close_sink", js, noop, noopComplete, sinkConfig, tracer, logger)
+			require.NoError(t, err)
+			if run {
+				require.NoError(t, sink.Run())
+				require.Error(t, sink.Run(), "a second Run must be rejected")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			require.NoError(t, sink.Close(ctx), "Close on an idle sink must return without hitting its deadline")
+			require.Less(t, time.Since(start), time.Second)
+		})
 	}
 }
