@@ -56,7 +56,8 @@ func (kv *countingWatchKV) stopCounts() []int {
 
 // Observation (arbiter): Lock deferred each attempt's watcher stop inside its retry loop, so
 // contended calls accumulated deferred closures and stopped every watcher twice on return.
-// Each attempt must stop its own watcher exactly once.
+// Each attempt must stop its own watcher exactly once (the lost-race path is checked in
+// TestMutexLockCountsLostRaces).
 func TestMutexLockStopsEachWatcherOnce(t *testing.T) {
 	setEnvironment(t, "test.MutexLockWatcher")
 	tc, err := getJSHelpers(t)
@@ -69,19 +70,6 @@ func TestMutexLockStopsEachWatcherOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, holder.TryLock(tc.ctx, 0))
 	defer func() { _ = holder.Unlock(context.Background()) }()
-
-	t.Run("MaxRetries", func(t *testing.T) {
-		kv := &countingWatchKV{KeyValue: bucket}
-		waiter, err := NewMutex(kv, "lock", time.Second, 4, 0, tc.logger)
-		require.NoError(t, err)
-		require.ErrorIs(t, waiter.Lock(tc.ctx), ErrMaxRetriesExceeded)
-
-		counts := kv.stopCounts()
-		require.Len(t, counts, 4, "one watcher per contended attempt")
-		for i, n := range counts {
-			require.Equal(t, 1, n, "watcher %d stopped %d times", i, n)
-		}
-	})
 
 	t.Run("ContextDeadline", func(t *testing.T) {
 		kv := &countingWatchKV{KeyValue: bucket}
