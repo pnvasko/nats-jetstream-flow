@@ -39,7 +39,42 @@ Estimated: 2026-12-12, after charting and the JetStream research (ticket 01) and
 | Hardening: distributed edge cases found late, +20–30% | 5–12 |
 | **Total** | **~30–55 developer-days (about 6–11 weeks)** |
 
-Coding agents shorten the writing. They don't much shorten testing the failure cases or the review, and those dominate here.
+Coding agents shorten the writing. They don't much shorten testing the failure cases or the review, and those dominate here. Section 3 estimates the agent-assisted case.
+
+## 3. Implementation with coding agents
+
+In this case agents write the code and tests, one ticket per pull request. The developer writes no code, but specifies, reviews, debugs and decides.
+
+| Piece | Solo (days) | With agents (days) | Why the gain is that size |
+|---|---|---|---|
+| Message format | 1–2 | 0.5 | Mechanical; the spec fixes it |
+| Splitter | 2–3 | 1 | Mostly glue around existing `StreamSource` |
+| Worker | 3–4 | 1–2 | Clear contract; timeout edge cases still need checking |
+| Collector | 5–8 | 3–5 | Races and restart behaviour must be debugged, not just written |
+| Nested Job tree | 3–5 | 2–3 | Correctness across levels |
+| Result storage | 1–3 | 0.5–1.5 | Mechanical once the model is chosen |
+| Cancellation | 2–3 | 1 | |
+| Status and statistics | 1–2 | 0.5 | |
+| Test setup (NATS 2.12 in Docker) | 0.5–1 | 0.25 | |
+| Failure tests | 5–8 | 3–5 | Agents write tests fast; flaky timing tests and wall-clock runs don't speed up |
+| Reference example and docs | 2–3 | 0.5–1 | Agents do this well |
+| **Subtotal** | **26–42** | **13–21** | |
+| Hardening (late edge cases) | 5–12 | 4–8 | Barely shrinks: finding the bug is the slow part |
+| **Total** | **30–55** | **17–29 (about 3.5–6 weeks)** | |
+
+**Running agents in parallel** could save about another week of calendar time. That only helps after the message format and the Collector's Job state are stable, because everything depends on them. After that, Splitter, Worker, status, cancellation and the example can be built at the same time. From that point the limit is the reviewer's throughput.
+
+**The halving holds only if:**
+1. **The spec is precise.** If an agent meets an undecided question mid-build and guesses, the guess costs days later. Take such questions back to this map rather than letting the agent decide.
+2. **There is a real NATS 2.12 server agents can test against.** Nothing pins a server version today. Without one, agents can't verify their own work and the estimate drifts back toward the solo numbers. Set it up first.
+3. **Pieces are small**: one per ticket, each its own pull request with its own tests.
+4. **Review is independent of the agent that wrote the code.** Tests written by the code's own author share its mistakes, which matters most for "`Finish` at most once" and idempotent Result counting. Use `.independent-review` or `/code-review`.
+
+**What doesn't change**
+- **Planning**: about 14–18 sessions, 12–20 hours of user time.
+- **Developer review**: about 1–2 h per piece, so **about 15–25 h** across about 11 pieces plus fixes, on top of planning.
+
+**Calibration** (weak): the semaphore (PR #6) and mutex bucket (PR #8) were each built with agents and merged on 2026-12-12. Git shows only their final commits, though, and the semaphore built on an earlier prototype in `potential_new_block/`, so history understates the true effort. Treat the per-piece numbers as judgement, not measurement. Recalibrate after the first two map-reduce pieces land. The Collector and the nested tree are less self-contained, so they carry the wider ranges.
 
 ## What moves the number most
 

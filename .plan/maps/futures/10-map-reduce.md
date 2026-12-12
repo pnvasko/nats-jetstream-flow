@@ -25,7 +25,7 @@ A written spec for a reusable map-reduce package in this library: Go API, subjec
 
 - **Domain**: Go library on NATS JetStream (`nats.go` v1.56). It builds on the existing `flow` package (StreamSource, Split, Sink) and the `coordination` package (KV store, Mutex, WaitGroup, Counter, Limiter). Vocabulary lives in [GLOSSARY.md](../../../GLOSSARY.md): Job, Root Job, Child Job, Task, Result, Splitter, Worker, Collector, Job deadline, Task timeout, Job statistics.
 - **Skills**: `grilling` + `domain-modeling` for every grilling ticket. Use `codebase-design` when the public API is on the table.
-- **Effort estimate** (2026-12-12): planning about 14–18 sessions; implementation about 30–55 developer-days. Full breakdown and what drives it: [ESTIMATE.md](../issues/10-map-reduce/ESTIMATE.md). Re-estimate after tickets 02–05 are resolved.
+- **Effort estimate** (2026-12-12): planning about 14–18 sessions; implementation about 30–55 developer-days solo, or about 17–29 days with coding agents. Full breakdown and what drives it: [ESTIMATE.md](../issues/10-map-reduce/ESTIMATE.md). Re-estimate after tickets 02–05 are resolved.
 - **Tickets**: `.plan/maps/issues/10-map-reduce/NN-<slug>.md`, with frontmatter `type`, `status` (`open`/`claimed`/`resolved`), `blocked_by`, `undermined_by` (tickets whose answer could invalidate this one) and `assignee` (the claim).
 - **Standing decisions from charting** (2026-12-12). Every ticket must respect these:
   - **Library roles take user functions.** The library owns the plumbing: the Splitter (consume source → user `Split` → publish Tasks), the Worker (consume Task → user `Run` → publish Result) and the Collector (track completion, enforce limits → user `Finish`). It never knows about databases or business payloads.
