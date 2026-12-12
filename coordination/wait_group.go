@@ -19,9 +19,13 @@ type WaitGroup struct {
 	cancel context.CancelFunc
 	ctxMu  sync.RWMutex
 
-	mu sync.Mutex // Protects RMW cycle within a single client instance
-	js jetstream.JetStream
-	kv jetstream.KeyValue
+	// mu is held for reading by Add, Close, Scope and Bucket and for writing by Delete, which
+	// removes the whole bucket. Operations on one group are serialised by groups instead,
+	// so unrelated groups never wait for each other.
+	mu     sync.RWMutex
+	groups keyedMutex
+	js     jetstream.JetStream
+	kv     jetstream.KeyValue
 
 	// jetstream.Stream
 
@@ -43,6 +47,12 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 		logger: logger,
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
+	ok := false
+	defer func() {
+		if !ok {
+			w.cancel()
+		}
+	}()
 
 	for _, opt := range opts {
 		if err := opt(w); err != nil {
@@ -51,7 +61,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 	}
 
 	if w.bucketName == "" {
-		w.bucketName = fmt.Sprintf("%s_%s", defaultWaitGroupBucketPrefix, w.scope)
+		w.bucketName = w.defaultBucketName(defaultWaitGroupBucketPrefix)
 	}
 
 	if w.cleanupTTL >= 0 && w.cleanupTTL <= time.Duration(100)*time.Millisecond {
@@ -70,6 +80,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 	kv, err := js.CreateKeyValue(w.ctx, keyValueConfig)
 	if err == nil {
 		w.kv = kv
+		ok = true
 		return w, nil
 	}
 
@@ -79,6 +90,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 			return nil, fmt.Errorf("failed to bind to existing KV store '%s': %s", w.bucketName, err.Error())
 		}
 		w.kv = kv
+		ok = true
 		return w, nil
 	} else {
 		return nil, fmt.Errorf("failed to create/get KV store '%s': %s", w.bucketName, err.Error())
@@ -86,15 +98,15 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 }
 
 func (w *WaitGroup) Scope() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 
 	return w.scope
 }
 
 func (w *WaitGroup) Bucket() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 
 	return w.bucketName
 }
@@ -114,8 +126,9 @@ func (w *WaitGroup) Add(ctx context.Context, groupId string, delta int) error {
 		return fmt.Errorf("group name cannot be empty")
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	defer w.groups.Lock(groupId)()
 
 	var lastErr error
 
@@ -138,16 +151,21 @@ func (w *WaitGroup) Add(ctx context.Context, groupId string, delta int) error {
 			return nil
 		}
 		if isJSWrongLastSequence(updateErr) {
+			timer := time.NewTimer(w.retryWait)
 			select {
-			case <-time.After(w.retryWait):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 				return ctx.Err()
+			case <-w.Context().Done():
+				timer.Stop()
+				return w.Context().Err()
 			}
 			continue
 		}
 		return fmt.Errorf("waitgroup add failed on attempt %d: %w", i+1, updateErr)
 	}
-	return fmt.Errorf("waitgroup add failed after %d attempts due to conflicts: last error: %s", w.maxRetryAttempts, lastErr.Error())
+	return fmt.Errorf("waitgroup add failed after %d attempts due to conflicts: last error: %w", w.maxRetryAttempts, lastErr)
 }
 
 func (w *WaitGroup) Done(ctx context.Context, groupId string) error {
@@ -169,6 +187,7 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 	}
 
 	var watcher jetstream.KeyWatcher
+	var sawInitialValue bool
 	defer func() {
 		if watcher != nil {
 			if err := watcher.Stop(); err != nil { // Best effort stop
@@ -181,9 +200,24 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 		}
 	}()
 
+	sleep := func() error {
+		select {
+		case <-time.After(w.retryWait):
+			return nil
+		case <-w.Context().Done():
+			return w.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	for {
 		if watcher == nil {
-			watcher, err = w.kv.Watch(w.ctx, groupId, jetstream.UpdatesOnly())
+			// Watch without UpdatesOnly: the watcher first delivers the key's current value
+			// (or nothing if it is absent), then a nil marker, then live updates. Starting from
+			// the current value closes the gap between the Get above and the watch, and also
+			// re-reads the state whenever the watcher has to be recreated.
+			watcher, err = w.kv.Watch(w.ctx, groupId)
 			if err != nil {
 				select {
 				case <-w.Context().Done():
@@ -193,22 +227,45 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 				default:
 				}
 				if errors.Is(err, jetstream.ErrBucketNotFound) || errors.Is(err, jetstream.ErrKeyNotFound) {
-					time.Sleep(w.retryWait)
+					if err := sleep(); err != nil {
+						return err
+					}
 					continue
 				}
 				return fmt.Errorf("failed to watch WaitGroup state for '%s': %s", groupId, err.Error())
 			}
+			sawInitialValue = false
 		}
 		select {
 		case update, ok := <-watcher.Updates():
 			if !ok {
 				w.logger.Ctx(ctx).Sugar().Warnf("Wait [%s]: Watcher updates channel closed unexpectedly.", groupId)
-				time.Sleep(w.retryWait)
+				_ = watcher.Stop()
 				watcher = nil
+				if err := sleep(); err != nil {
+					return err
+				}
 				continue
 			}
-			w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: Watcher received update: Op=%s, Rev=%d. Looping to retry Wait.", groupId, update.Operation(), update.Value())
-			if string(update.Value()) == "0" {
+			if update == nil {
+				// End of initial values. If none was delivered the key is absent, which
+				// getState treats as zero.
+				if !sawInitialValue {
+					return nil
+				}
+				continue
+			}
+			sawInitialValue = true
+			if op := update.Operation(); op == jetstream.KeyValueDelete || op == jetstream.KeyValuePurge {
+				w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: group state removed (Op=%s); treating as zero.", groupId, op)
+				return nil
+			}
+			value, parseErr := strconv.Atoi(string(update.Value()))
+			if parseErr != nil {
+				return fmt.Errorf("failed to parse value for wait group '%s': %w", groupId, parseErr)
+			}
+			w.logger.Ctx(ctx).Sugar().Debugf("Wait [%s]: Watcher received update: Op=%s, Rev=%d, Value=%d.", groupId, update.Operation(), update.Revision(), value)
+			if value == 0 {
 				return nil
 			}
 			continue
@@ -220,13 +277,21 @@ func (w *WaitGroup) Wait(ctx context.Context, groupId string) error {
 	}
 }
 
-func (w *WaitGroup) Close(ctx context.Context, groupId string) error {
-	w.mu.Lock() // Ensure no other operations are mid-RMW
-	defer w.mu.Unlock()
+// Shutdown releases the instance: it cancels the context derived in NewWaitGroup, so
+// pending Wait calls return context.Canceled. It does not touch any group's state in the
+// bucket; use Close for that. Call it once the instance is no longer needed.
+func (w *WaitGroup) Shutdown() {
+	w.cancel()
+}
 
+// Close removes the state of one group from the bucket.
+func (w *WaitGroup) Close(ctx context.Context, groupId string) error {
 	if groupId == "" {
 		return fmt.Errorf("group name cannot be empty")
 	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	defer w.groups.Lock(groupId)() // wait for an Add on this group that is mid-RMW
 
 	// Use Purge to remove the key, ignoring not found errors
 	err := w.kv.Purge(ctx, groupId)
@@ -269,13 +334,11 @@ func (w *WaitGroup) getState(ctx context.Context, groupId string) (int, uint64, 
 	entry, err := w.kv.Get(ctx, groupId)
 
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyDeleted) {
-			fmt.Println("getState.ErrKeyDeleted: ", err)
-		}
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			// Key not found: Initialize state. Revision is 0 for Create.
-			// try get revision from history
-			// getRevisionFromHistory
+		// A group whose key is absent, deleted or purged has nothing outstanding, as Wait
+		// also treats it. nats.go reports a deleted key as ErrKeyNotFound from Get today;
+		// ErrKeyDeleted is accepted too. Revision 0 makes Add use Create, which also
+		// replaces a delete marker.
+		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
 			return 0, 0, nil
 		}
 		if errors.Is(err, jetstream.ErrBucketNotFound) {

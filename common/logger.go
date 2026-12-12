@@ -2,9 +2,7 @@ package common
 
 import (
 	"context"
-	"github.com/go-logr/zapr"
 	"github.com/uptrace/opentelemetry-go-extra/otelzap"
-	"github.com/vmihailenco/taskq/v4"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"os"
@@ -32,7 +30,7 @@ func (log *LibLogger) ZapLogger() *zap.Logger {
 
 func NewLoggerWithParams(dsn, serviceName, environment, version, key string, debug bool) (*LibLogger, error) {
 	cfg := DevOtlpConfig{
-		debug:       true,
+		debug:       debug,
 		dsn:         dsn,
 		serviceName: serviceName,
 		environment: environment,
@@ -70,11 +68,20 @@ func NewLibLogger(cfg OtlpConfig) (*LibLogger, error) {
 	logger := &LibLogger{
 		Logger: otelzap.New(zapLogger, options...),
 	}
-	zap.ReplaceGlobals(logger.ZapLogger())
-	otelzap.ReplaceGlobals(logger.OtelZapLogger())
-
-	zaprLogger := zapr.NewLogger(logger.ZapLogger())
-	taskq.SetLogger(zaprLogger)
-
 	return logger, nil
+}
+
+// ReplaceGlobals installs this logger as the process-wide zap and otelzap logger and
+// returns a function that restores the previous ones. NewLibLogger does not do this itself:
+// a library constructor should not change logging for the rest of the process. Call it
+// once, from main, if the application wants zap.L() and otelzap.L() to log through this
+// logger. Libraries that take a logr.Logger (taskq, for example) can be given
+// zapr.NewLogger(log.ZapLogger()).
+func (log *LibLogger) ReplaceGlobals() (restore func()) {
+	restoreZap := zap.ReplaceGlobals(log.ZapLogger())
+	restoreOtelZap := otelzap.ReplaceGlobals(log.OtelZapLogger())
+	return func() {
+		restoreOtelZap()
+		restoreZap()
+	}
 }

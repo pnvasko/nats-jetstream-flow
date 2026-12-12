@@ -83,15 +83,22 @@ func (future *Future[T]) Wait() {
 	}
 }
 
-// Return the result and error of the async task.
+// Await waits for the async task and returns its result and error.
+// If the future's context is done first, it returns the zero value and the context's error.
+// value and err are only read after ch is closed, which happens after they are written.
 func (future *Future[T]) Await() (T, error) {
-	future.Wait()
-	return future.value, future.err
+	return future.Value()
 }
 
 // Return the result of the async task,
 // nil if no result or error occurred.
 func (future *Future[T]) Value() (T, error) {
+	// Prefer a published result over a context that was cancelled afterwards.
+	select {
+	case <-future.ch:
+		return future.value, future.err
+	default:
+	}
 	select {
 	case <-future.ctx.Done():
 		return zero[T](), future.ctx.Err()
@@ -100,9 +107,15 @@ func (future *Future[T]) Value() (T, error) {
 	}
 }
 
-// Done indicates if the fn has finished.
+// Done reports whether the result has been published (SetValue, SetError or CloseInner
+// has completed). The done flag alone is not enough: it is set before the result is written.
 func (future *Future[T]) Done() bool {
-	return future.done.Load()
+	select {
+	case <-future.ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // False if error occurred,
@@ -119,6 +132,11 @@ func (future *Future[T]) OK() bool {
 // Return the error of the async task,
 // nil if no error.
 func (future *Future[T]) Err() error {
+	select {
+	case <-future.ch:
+		return future.err
+	default:
+	}
 	select {
 	case <-future.ch:
 		return future.err

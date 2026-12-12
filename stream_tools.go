@@ -19,9 +19,12 @@ func CreateOrUpdateStream(ctx context.Context, js jetstream.JetStream, config St
 		AllowMsgTTL: config.AllowMsgTTL(),
 	}
 
-	if config.DiscardPolicy() == jetstream.DiscardNew && config.MaxMsgsPerSubject() > 0 {
-		streamConfig.DiscardNewPerSubject = config.DiscardPolicyMsgsPerSubject()
-		streamConfig.MaxMsgsPerSubject = config.MaxMsgsPerSubject()
+	if n := config.MaxMsgsPerSubject(); n > 0 {
+		streamConfig.MaxMsgsPerSubject = n
+		// The server only accepts DiscardNewPerSubject together with DiscardNew.
+		if config.DiscardPolicy() == jetstream.DiscardNew {
+			streamConfig.DiscardNewPerSubject = config.DiscardPolicyMsgsPerSubject()
+		}
 	}
 
 	return js.CreateOrUpdateStream(ctx, streamConfig)

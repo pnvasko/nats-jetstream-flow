@@ -113,7 +113,7 @@ func NewObjectStore[T Object, UpdateInput any](ctx context.Context,
 	}
 
 	if m.bucketName == "" {
-		m.bucketName = fmt.Sprintf("%s_%s", defaultObjectStoreBucketPrefix, m.scope)
+		m.bucketName = m.defaultBucketName(defaultObjectStoreBucketPrefix)
 	}
 
 	keyValueConfig := jetstream.KeyValueConfig{
@@ -314,15 +314,18 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 		return fmt.Errorf("failed to resolve label: %w", err)
 	}
 	var watcher jetstream.KeyWatcher
+	stopWatcher := func(w jetstream.KeyWatcher) {
+		if err := w.Stop(); err != nil && !isBenignWatcherStopError(err) {
+			logCtx := m.Context()
+			if logCtx == nil || logCtx.Err() != nil {
+				logCtx = context.Background()
+			}
+			m.logger.Ctx(logCtx).Sugar().Errorf("failed to stop watcher [%s]: %v", label, err)
+		}
+	}
 	defer func() {
 		if watcher != nil {
-			if err := watcher.Stop(); err != nil && isJSConsumerNotFound(err) {
-				logCtx := m.Context()
-				if logCtx == nil || logCtx.Err() != nil {
-					logCtx = context.Background()
-				}
-				m.logger.Ctx(logCtx).Sugar().Errorf("failed to stop watcher [%s]: %v", label, err)
-			}
+			stopWatcher(watcher)
 		}
 	}()
 
@@ -352,10 +355,13 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 		case entry, ok := <-watcher.Updates():
 			if !ok {
 				m.logger.Ctx(ctx).Sugar().Warnf("watcher [%s] updates channel closed unexpectedly.", label)
+				// Release the dead watcher before replacing it; the deferred stop only
+				// covers the current one.
+				stopWatcher(watcher)
+				watcher = nil
 				if err := m.sleepWithContext(ctx); err != nil {
 					return err
 				}
-				watcher = nil
 				continue
 			}
 			if entry != nil {
@@ -387,22 +393,35 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 	}
 }
 
+// sleepWithContext waits retryWait, returning early with the context error if ctx ends or
+// the store is closed.
 func (m *ObjectStore[T, R]) sleepWithContext(ctx context.Context) error {
+	timer := time.NewTimer(m.retryWait)
+	defer timer.Stop()
 	select {
-	case <-time.After(m.retryWait):
+	case <-timer.C:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-m.Context().Done():
+		return m.Context().Err()
 	}
 }
 
+// Delete removes the object for params. It takes the same per-label lock as Update, Read and
+// Reset, so it waits for an in-flight read-modify-write on that label instead of landing in
+// the middle of it, and it does not block other labels.
 func (m *ObjectStore[T, R]) Delete(ctx context.Context, params *LabelParams) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	label, err := m.resolveLabel(params) // Use the new resolver
 	if err != nil {
 		return fmt.Errorf("failed to resolve label: %w", err) // Add context to the error
 	}
+	lm := m.getLabelMutex(label)
+	lm.mu.Lock()
+	defer func() {
+		lm.mu.Unlock()
+		m.releaseLabelMutex(label)
+	}()
 	return m.kv.Delete(ctx, label)
 }
 
@@ -469,33 +488,25 @@ func (m *ObjectStore[T, R]) getNewValue(ctx context.Context, label string, value
 	var entryValue []byte
 	var revision uint64
 	entry, err := m.kv.Get(ctx, label)
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		if errors.Is(err, jetstream.ErrKeyDeleted) {
-			m.logger.Ctx(ctx).Sugar().Warnf("key [%s] deleted: %s", label, err.Error())
-		}
-
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			var emptyMetric T = m.objectFactory()
-			emptyRecord, emptyRecordError := emptyMetric.Empty()
-			if emptyRecordError != nil {
-				return nil, 0, fmt.Errorf("failed to create empty record: %w", emptyRecordError)
-			}
-			return emptyRecord, 0, nil
-		}
-		if errors.Is(err, jetstream.ErrBucketNotFound) {
-			return nil, 0, fmt.Errorf("objects bucket '%s' not found: %w", m.bucketName, err)
-		}
-	} else if errors.Is(err, jetstream.ErrKeyNotFound) {
+	switch {
+	case err == nil:
+		entryValue = entry.Value()
+		revision = entry.Revision()
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		// Absent, deleted or purged (Get reports deleted keys as not found): start from an
+		// empty object; revision 0 makes the caller Create the key.
 		var emptyRecordError error
 		var emptyMetric T = m.objectFactory()
-		revision = uint64(0)
 		entryValue, emptyRecordError = emptyMetric.Empty()
 		if emptyRecordError != nil {
 			return nil, 0, fmt.Errorf("failed to create empty record: %w", emptyRecordError)
 		}
-	} else {
-		entryValue = entry.Value()
-		revision = entry.Revision()
+	case errors.Is(err, jetstream.ErrBucketNotFound):
+		return nil, 0, fmt.Errorf("objects bucket '%s' not found: %w", m.bucketName, err)
+	default:
+		// A timeout, cancelled context or connection error says nothing about the stored
+		// state: never treat it as an empty object.
+		return nil, 0, fmt.Errorf("failed to read objects state for key [%s]: %w", label, err)
 	}
 
 	var object T = m.objectFactory()
@@ -504,7 +515,7 @@ func (m *ObjectStore[T, R]) getNewValue(ctx context.Context, label string, value
 		obj := &proto.BaseMetric{}
 		baseMetricErr := obj.UnmarshalVT(entryValue)
 		if baseMetricErr != nil {
-			fmt.Printf("baseMetricErr: %s, %w\n", label, baseMetricErr)
+			fmt.Printf("baseMetricErr: %s, %v\n", label, baseMetricErr)
 		} else {
 			fmt.Printf("it is BaseMetric:%s, %+v\n", label, obj)
 		}

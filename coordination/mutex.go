@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/pnvasko/nats-jetstream-flow/common"
 	"github.com/rs/xid"
+	"github.com/uptrace/opentelemetry-go-extra/otelzap"
 	"go.uber.org/zap"
 )
 
@@ -39,13 +40,16 @@ type Mutex struct {
 	maxRetries      int           // Maximum number of retry attempts (0 = unlimited)
 	maxLockDuration time.Duration // Maximum duration a lock can be held
 	lockAcquiredAt  time.Time     // When the lock was acquired
-	deadlockCheck   *time.Timer   // Timer for deadlock detection
+	deadlockCheck   *time.Timer   // Timer for deadlock detection, or for the end of a fixed lease
 
-	mu           sync.Mutex // Protects acquired, lockRevision, cancelRenewal, deadlockCheck, lockAcquiredAt
+	mu           sync.Mutex // Protects acquired, lockRevision, leaseUntil, cancelRenewal, deadlockCheck, lockAcquiredAt
 	acquired     bool
 	lockRevision uint64
+	// leaseUntil is the latest time this instance may assume the key is still its own: the
+	// start of the last successful write plus the TTL that write carries. Past it, the key
+	// may have expired on the server and been taken by another instance.
+	leaseUntil time.Time
 
-	rng    *rand.Rand
 	logger common.Logger
 }
 
@@ -94,14 +98,17 @@ func NewMutex(kv jetstream.KeyValue, key string, renewalInterval time.Duration, 
 		renewalInterval: renewalInterval,
 		maxRetries:      maxRetries,
 		maxLockDuration: maxLockDuration,
-		// Using a mutex to protect rng if it were used by multiple goroutines concurrently.
-		// For now, it's primarily used in Lock, so this is mostly defensive.
-		rng:    rand.New(rand.NewSource(time.Now().UnixNano())),
-		logger: logger,
+		logger:          logger,
 	}, nil
 }
 
 // TryLock attempts to acquire the lock immediately without waiting.
+//
+// With ttl > 0 the key is created with that per-key TTL (the bucket needs LimitMarkerTTL,
+// NATS 2.11+) and the lock is a fixed lease: it is not renewed, and this instance stops
+// considering it held once ttl has elapsed, by which time the server expires the key.
+// With ttl <= 0 the lease follows the bucket TTL and is renewed in the background.
+//
 // Returns ErrLockHeld if this instance already holds the lock.
 // Returns ErrLockAlreadyHeldByOther if another instance holds the lock.
 // Returns other errors for NATS-related issues.
@@ -113,15 +120,14 @@ func (m *Mutex) TryLock(ctx context.Context, ttl time.Duration) error {
 	}
 	m.mu.Unlock()
 
-	// jetstream.KeyTTL(15*time.Minute)
 	var opts []jetstream.KVCreateOpt
 	if ttl > 0 {
-		m.mu.Lock()
-		m.maxLockDuration = ttl + ttl/10
-		m.mu.Unlock()
 		opts = append(opts, jetstream.KeyTTL(ttl))
 	}
 
+	// The server starts the key's TTL when it stores it, which is after start, so a lease
+	// measured from start always ends locally before the key expires.
+	start := time.Now()
 	rev, err := m.kv.Create(ctx, m.key, m.id, opts...)
 	if err != nil {
 		// Contention
@@ -138,10 +144,45 @@ func (m *Mutex) TryLock(ctx context.Context, ttl time.Duration) error {
 
 	m.acquired = true
 	m.lockRevision = rev
-	m.lockAcquiredAt = time.Now()
+	m.lockAcquiredAt = start
 
-	m.setupRenewalAndDeadlockCheck() // Helper function for common setup
+	if ttl > 0 {
+		m.startFixedLease(start.Add(ttl))
+		return nil
+	}
+	m.leaseUntil = start.Add(m.kvTTL)
+	m.setupRenewalAndDeadlockCheck()
 	return nil
+}
+
+// startFixedLease arms a timer that ends ownership at until; nothing is renewed.
+// Assumes m.mu is locked by the caller.
+func (m *Mutex) startFixedLease(until time.Time) {
+	m.stopRenewalAndDeadlockCheck()
+	m.leaseUntil = until
+	m.deadlockCheck = time.AfterFunc(time.Until(until), func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.expireLeaseLocked()
+	})
+}
+
+// expireLeaseLocked drops ownership if the lease has run out, and reports whether the lock
+// is still held. Assumes m.mu is locked by the caller.
+func (m *Mutex) expireLeaseLocked() bool {
+	if !m.acquired {
+		return false
+	}
+	if time.Now().Before(m.leaseUntil) {
+		return true
+	}
+	m.logger.Ctx(context.Background()).Sugar().Warnf(
+		"Lease for key '%s' (instance %s) ran out at %s; no longer considering the lock held",
+		m.key, m.idString, m.leaseUntil.Format(time.RFC3339Nano))
+	m.stopRenewalAndDeadlockCheck()
+	m.acquired = false
+	m.lockRevision = 0
+	return false
 }
 
 // Lock attempts to acquire the lock, waiting and retrying with exponential backoff and jitter
@@ -190,6 +231,7 @@ func (m *Mutex) Lock(ctx context.Context) error {
 		case <-timer.C:
 			retryCount++
 
+			start := time.Now()
 			rev, err := m.kv.Create(ctx, m.key, m.id)
 			if err == nil {
 				l.Debugf("Lock acquired for key '%s' with revision %d after %d attempts (instance %s)", m.key, rev, retryCount, m.idString)
@@ -197,7 +239,8 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				defer m.mu.Unlock()
 				m.acquired = true
 				m.lockRevision = rev
-				m.lockAcquiredAt = time.Now()
+				m.lockAcquiredAt = start
+				m.leaseUntil = start.Add(m.kvTTL)
 				m.setupRenewalAndDeadlockCheck()
 				return nil
 			}
@@ -212,67 +255,22 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				return fmt.Errorf("nats kv create failed: %w", err)
 			}
 
-			l.Debugf("Lock key '%s' exists, starting watch (instance %s)", m.key, m.idString)
-			watcher, watchErr := m.kv.Watch(ctx, m.key)
-			if watchErr != nil {
-				l.Errorf("Failed to create watcher for key '%s' (instance %s): %v", m.key, m.idString, watchErr)
-
-				// Check context error before returning the watch error
-				if ctxErr := context.Cause(ctx); ctxErr != nil {
-					return ctxErr
-				}
-				return fmt.Errorf("nats kv watch failed: %w", watchErr)
-			}
-
-			stopWatcher := func() {
-				stopErr := watcher.Stop()
-				if stopErr != nil &&
-					!errors.Is(stopErr, nats.ErrTimeout) &&
-					!errors.Is(stopErr, context.Canceled) &&
-					!errors.Is(stopErr, context.DeadlineExceeded) {
-					l.Warnf("Unexpected error stopping watcher for key '%s' (instance %s): %v", m.key, m.idString, stopErr)
-				}
-			}
-			defer stopWatcher()
-
-			var keyDeleted bool
-
-			select {
-			case <-ctx.Done():
-				cause := context.Cause(ctx)
-				l.Warnf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
-				return cause
-			case update, ok := <-watcher.Updates():
-				stopWatcher()
-				if !ok {
-					l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
-					keyDeleted = true
-				} else if update == nil {
-					l.Debugf("Watcher sentinel or no immediate delete observed for key '%s' (instance %s); applying backoff", m.key, m.idString)
-					keyDeleted = false
-				} else if update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge {
-					l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
-					keyDeleted = true
-				} else {
-					l.Debugf("Watched key '%s' updated (Op: %s), retrying after backoff (instance %s)", m.key, update.Operation().String(), m.idString)
-					keyDeleted = false
-				}
+			keyDeleted, err := m.waitForRelease(ctx, l)
+			if err != nil {
+				return err
 			}
 
 			if keyDeleted {
 				timer.Reset(0)
 			} else {
 				backoff = minDuration(backoff*2, maxBackoff)
-				jitter := time.Duration(float64(backoff) * (m.rng.Float64()*0.4 - 0.2))
+				// The package-level generator is safe for concurrent Lock calls on one instance.
+				jitter := time.Duration(float64(backoff) * (rand.Float64()*0.4 - 0.2))
 				nextTry := backoff + jitter
 				if nextTry <= 0 {
 					nextTry = time.Millisecond * 10 // Ensure a minimum delay
 				}
 				timer.Reset(nextTry)
-				// jitterFactor := time.Duration(m.rng.Int63n(int64(backoff) + 1))
-				//if jitterFactor <= 0 {
-				//	jitterFactor = 10 * time.Millisecond
-				//}
 				l.Debugf("Retrying lock acquisition for key '%s' after %v (attempt %d/%d, instance %s)",
 					m.key, nextTry, retryCount, m.maxRetries, m.idString)
 			}
@@ -280,11 +278,62 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	}
 }
 
-// Unlock releases the acquired lock.
-// It will attempt to delete the key from the KV store using the stored revision.
-// If the key is not found or the revision mismatches, it logs a warning.
-// Returns ErrLockLost if the lock was already lost (e.g., due to expiration or another instance stealing it).
+// waitForRelease watches the lock key after a failed Create and reports whether the key was
+// deleted or purged (try again at once) or still held (back off). It runs once per Lock
+// attempt and stops its watcher before returning, so contended Lock calls do not pile up
+// deferred stops or live watchers across attempts.
+func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithCtx) (keyDeleted bool, err error) {
+	l.Debugf("Lock key '%s' exists, starting watch (instance %s)", m.key, m.idString)
+	watcher, watchErr := m.kv.Watch(ctx, m.key)
+	if watchErr != nil {
+		l.Errorf("Failed to create watcher for key '%s' (instance %s): %v", m.key, m.idString, watchErr)
+		// Check context error before returning the watch error
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, fmt.Errorf("nats kv watch failed: %w", watchErr)
+	}
+	defer func() {
+		stopErr := watcher.Stop()
+		if stopErr != nil &&
+			!errors.Is(stopErr, nats.ErrTimeout) &&
+			!errors.Is(stopErr, context.Canceled) &&
+			!errors.Is(stopErr, context.DeadlineExceeded) {
+			l.Warnf("Unexpected error stopping watcher for key '%s' (instance %s): %v", m.key, m.idString, stopErr)
+		}
+	}()
 
+	select {
+	case <-ctx.Done():
+		cause := context.Cause(ctx)
+		l.Warnf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
+		return false, cause
+	case update, ok := <-watcher.Updates():
+		switch {
+		case !ok:
+			l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
+			return true, nil
+		case update == nil:
+			l.Debugf("Watcher sentinel or no immediate delete observed for key '%s' (instance %s); applying backoff", m.key, m.idString)
+			return false, nil
+		case update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge:
+			l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
+			return true, nil
+		default:
+			l.Debugf("Watched key '%s' updated (Op: %s), retrying after backoff (instance %s)", m.key, update.Operation().String(), m.idString)
+			return false, nil
+		}
+	}
+}
+
+// Unlock releases the acquired lock.
+// It stops lease renewal, then deletes the key if it still holds this instance's ID,
+// retrying on revision conflicts up to maxRetries times (0 = until ctx is done).
+// After Unlock returns, this instance no longer considers the lock held, whatever the result.
+// Returns nil if the key was deleted or was already gone.
+// Returns ErrLockLost if another instance owns the key.
+// Returns an error wrapping ErrMaxRetriesExceeded, a context error, or the NATS error
+// if the key could not be deleted; it then expires through the bucket TTL.
 func (m *Mutex) Unlock(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.acquired {
@@ -321,54 +370,70 @@ func (m *Mutex) Unlock(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var attempts int
-	for attempts = 0; attempts < m.maxRetries; attempts++ {
+	// Renewal has been stopped above, so from here on this instance no longer maintains the
+	// lease. Whatever the outcome of the delete, local state must say "not held": if the
+	// delete fails, the key expires through the bucket TTL.
+	defer func() {
+		m.acquired = false
+		m.lockRevision = 0
+	}()
+
+	// maxRetries == 0 means unlimited, as for Lock; the loop is then bounded by ctx.
+	backoff := 10 * time.Millisecond
+	var lastErr error
+	for attempt := 1; m.maxRetries == 0 || attempt <= m.maxRetries; attempt++ {
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			return fmt.Errorf("unlock of key '%s' interrupted after %d attempts: %w", m.key, attempt-1, ctxErr)
+		}
+
 		entry, getErr := m.kv.Get(ctx, m.key)
 		if getErr != nil {
 			if errors.Is(getErr, jetstream.ErrKeyNotFound) {
-				l.Warn("already gone; call it unlocked.")
-				m.acquired = false
-				m.lockRevision = 0
+				l.Sugar().Debugf("Unlock for key '%s' found it already gone (instance %s)", m.key, m.idString)
 				return nil
 			}
 			l.Error("failed get mutex key before delete", zap.Error(getErr))
-			return getErr
+			return fmt.Errorf("unlock of key '%s': get failed: %w", m.key, getErr)
 		}
 
 		if !bytes.Equal(entry.Value(), m.id) {
-			l.Error("someone else owns it now")
-			m.acquired = false
-			m.lockRevision = 0
+			l.Warn("unlock: lock is owned by another instance", zap.String("key", m.key), zap.String("id", m.idString))
 			return ErrLockLost
 		}
 
-		if err := m.kv.Delete(ctx, m.key, jetstream.LastRevision(entry.Revision())); err != nil {
-			if errors.Is(err, jetstream.ErrKeyExists) {
-				l.Warn("unlock failed, wrong last revision",
-					zap.Error(err),
-					zap.String("key", m.key),
-					zap.String("id", m.idString),
-					zap.Uint64("revision.current", currentRevision),
-					zap.Uint64("revision.entry", entry.Revision()),
-				)
-				continue
-			}
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
-				l.Sugar().Warnf("Unlock for key '%s' found key already deleted (or expired) (instance %s)", m.key, m.idString)
-				break
-			}
-			l.Error("failed delete mutex error", zap.Error(err))
-			continue
-		} else {
+		err := m.kv.Delete(ctx, m.key, jetstream.LastRevision(entry.Revision()))
+		if err == nil {
 			l.Sugar().Debugf("successfully unlocked key '%s' (instance %s)", m.key, m.idString)
-			m.acquired = false
-			m.lockRevision = 0
 			return nil
 		}
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			l.Sugar().Debugf("Unlock for key '%s' found it already deleted or expired (instance %s)", m.key, m.idString)
+			return nil
+		}
+		if !errors.Is(err, jetstream.ErrKeyExists) && !isJSWrongLastSequence(err) {
+			l.Error("failed delete mutex key", zap.Error(err))
+			return fmt.Errorf("unlock of key '%s': delete failed: %w", m.key, err)
+		}
+
+		// Revision moved between Get and Delete (e.g. a renewal that was already in flight):
+		// re-read and try again.
+		lastErr = err
+		l.Warn("unlock failed, wrong last revision; retrying",
+			zap.Error(err),
+			zap.String("key", m.key),
+			zap.String("id", m.idString),
+			zap.Uint64("revision.current", currentRevision),
+			zap.Uint64("revision.entry", entry.Revision()),
+			zap.Int("attempt", attempt),
+		)
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+		backoff = minDuration(backoff*2, 500*time.Millisecond)
 	}
 
-	l.Sugar().Debugf("failed unlocked mutex key '%s' (instance %s) after %d attempts", m.key, m.idString, attempts)
-	return nil
+	return fmt.Errorf("unlock of key '%s' failed after %d attempts: %w", m.key, m.maxRetries, errors.Join(ErrMaxRetriesExceeded, lastErr))
 }
 
 func (m *Mutex) CancelRenewal() error {
@@ -416,17 +481,23 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.mu.Lock()
-			if !m.acquired {
+			if !m.expireLeaseLocked() {
 				m.mu.Unlock()
-				l.Warnf("Renewal routine for key '%s' (instance %s) stopping: lock no longer marked as acquired.", m.key, m.idString)
+				l.Warnf("Renewal routine for key '%s' (instance %s) stopping: lock no longer held.", m.key, m.idString)
 				return
 			}
 			currentRevision := m.lockRevision
 			ownerID := m.id
+			leaseUntil := m.leaseUntil
 			m.mu.Unlock() // Unlock before NATS call
 
 			l.Debugf("Renewing lock for key '%s' with revision %d (instance %s)", m.key, currentRevision, m.idString)
-			newRev, err := m.kv.Update(ctx, m.key, ownerID, currentRevision)
+			// A renewal that only completes after the lease ran out cannot be trusted, so the
+			// call is bounded by the lease.
+			attemptStart := time.Now()
+			updateCtx, cancelUpdate := context.WithDeadline(ctx, leaseUntil)
+			newRev, err := m.kv.Update(updateCtx, m.key, ownerID, currentRevision)
+			cancelUpdate()
 			m.mu.Lock() // Re-lock to update state
 
 			if !m.acquired {
@@ -437,6 +508,8 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 
 			if err == nil {
 				m.lockRevision = newRev
+				// The update replaced the key, which now expires through the bucket TTL.
+				m.leaseUntil = attemptStart.Add(m.kvTTL)
 				if newRev != currentRevision {
 					l.Debugf("Lock successfully renewed for key '%s', new revision %d (instance %s)", m.key, newRev, m.idString)
 				} else {
@@ -455,9 +528,12 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 					m.mu.Unlock()
 					return
 				}
-				if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyExists) {
+				// A revision conflict means another writer (or a delete) moved the key on, so
+				// the lock is lost. nats.go reports it as ErrKeyExists today; check the server's
+				// wrong-last-sequence code too, as Unlock does, so this never depends on that mapping.
+				if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyExists) || isJSWrongLastSequence(err) {
 					errMsg := "key not found"
-					if errors.Is(err, jetstream.ErrKeyExists) {
+					if !errors.Is(err, jetstream.ErrKeyNotFound) {
 						errMsg = "revision mismatch"
 					}
 					l.Warnf("Renewal failed for key '%s': Lock lost (%s on update from %d, instance %s). Stopping renewal.", m.key, errMsg, currentRevision, m.idString)
@@ -466,6 +542,10 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 						m.cancelRenewal()
 						m.cancelRenewal = nil
 					}
+					m.mu.Unlock()
+					return
+				} else if !m.expireLeaseLocked() {
+					l.Warnf("Renewal for key '%s' failed (revision %d, instance %s): %v. The lease has run out; stopping renewal.", m.key, currentRevision, m.idString, err)
 					m.mu.Unlock()
 					return
 				} else {
@@ -477,11 +557,12 @@ func (m *Mutex) startRenewal(ctx context.Context) {
 	}
 }
 
-// IsAcquired returns true if this Mutex instance currently holds the lock.
+// IsAcquired returns true if this Mutex instance currently holds the lock: it acquired it
+// and its lease has not run out.
 func (m *Mutex) IsAcquired() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.acquired
+	return m.expireLeaseLocked()
 }
 
 // GetLockOwnerID returns the unique ID of this mutex instance.
@@ -493,16 +574,7 @@ func (m *Mutex) GetLockOwnerID() []byte {
 // the renewal goroutine and the deadlock detection timer.
 // Assumes m.mu is locked by the caller.
 func (m *Mutex) setupRenewalAndDeadlockCheck() {
-	// If a previous renewal/deadlock check was active (e.g., from a failed Lock attempt), stop it.
-	// This is defensive and might not be strictly needed if `acquired` state is always reset.
-	if m.deadlockCheck != nil {
-		m.deadlockCheck.Stop()
-		m.deadlockCheck = nil
-	}
-	if m.cancelRenewal != nil {
-		m.cancelRenewal()
-		// Wait for the old goroutine to stop if necessary, though not strictly required if m.acquired becomes false.
-	}
+	m.stopRenewalAndDeadlockCheck()
 
 	if m.maxLockDuration > 0 {
 		m.deadlockCheck = time.AfterFunc(m.maxLockDuration, func() {
@@ -518,6 +590,19 @@ func (m *Mutex) setupRenewalAndDeadlockCheck() {
 		defer m.renewalWG.Done()
 		m.startRenewal(m.renewalCtx)
 	}()
+}
+
+// stopRenewalAndDeadlockCheck stops the renewal goroutine and the deadlock/lease timer, if any.
+// Assumes m.mu is locked by the caller.
+func (m *Mutex) stopRenewalAndDeadlockCheck() {
+	if m.deadlockCheck != nil {
+		m.deadlockCheck.Stop()
+		m.deadlockCheck = nil
+	}
+	if m.cancelRenewal != nil {
+		m.cancelRenewal()
+		m.cancelRenewal = nil
+	}
 }
 
 // handlePotentialDeadlock is called if the maxLockDuration is exceeded.

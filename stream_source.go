@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -43,8 +44,14 @@ type StreamSourceConfig struct {
 
 type StreamSourceConfigOption func(*StreamSourceConfig) error
 
+// WithFetchBatchSizeStreamSource sets how many messages the consumer pulls per request
+// (jetstream.PullMaxMessages). Without it the nats.go default applies. A PullMaxMessages
+// passed with WithPullOptions takes precedence; it cannot be combined with PullMaxBytes.
 func WithFetchBatchSizeStreamSource(n int) StreamSourceConfigOption {
 	return func(cfg *StreamSourceConfig) error {
+		if n <= 0 {
+			return fmt.Errorf("fetch batch size must be positive, got %d", n)
+		}
 		cfg.fetchBatchSize = n
 		return nil
 	}
@@ -120,7 +127,6 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 		poolSize:                flow.DefaultPoolSize,
 		poolSizePerPool:         flow.DefaultPoolSizePerPool,
 		outputChannelBufferSize: defaultBufferSize,
-		fetchBatchSize:          1,
 		ackAsync:                true,
 		nakDelay:                NewStaticDelay(defaultNakDelay),
 		processAckWait:          defaultProcessAckWait,
@@ -132,8 +138,14 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 		}
 	}
 
-	if cfg.ConsumerConfig.AckWait() <= cfg.processAckWait {
-		return nil, fmt.Errorf("Ack wait time must be greater than process Ack wait time")
+	// Workers ack and nack messages independently and out of order; under AckAll an ack
+	// of a later message would also ack every earlier one still in flight or nacked.
+	if cfg.ConsumerConfig.AckPolicy() == jetstream.AckAllPolicy {
+		return nil, fmt.Errorf("ack policy %s is not supported: stream source acks messages individually and out of order; use AckExplicitPolicy", jetstream.AckAllPolicy)
+	}
+
+	if ackDeadline := effectiveAckDeadline(cfg.ConsumerConfig); ackDeadline <= cfg.processAckWait {
+		return nil, fmt.Errorf("ack deadline %s (AckWait, or the shortest BackOff entry when BackOff is set) must be greater than process ack wait %s", ackDeadline, cfg.processAckWait)
 	}
 
 	if cfg.StreamConfig.CleanupTTL() != 0 && cfg.StreamConfig.CleanupTTL() <= time.Duration(100)*time.Millisecond {
@@ -141,6 +153,21 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 	}
 
 	return cfg, nil
+}
+
+// effectiveAckDeadline is the shortest time the server waits for an ack before redelivering.
+// With BackOff set, the server uses BackOff[n-1] as the deadline of delivery n (the last entry
+// from then on) instead of AckWait, so the shortest entry is the one that matters.
+func effectiveAckDeadline(cfg *ConsumerConfig) time.Duration {
+	backOff := cfg.BackOff()
+	if len(backOff) == 0 {
+		return cfg.AckWait()
+	}
+	shortest := backOff[0]
+	for _, d := range backOff[1:] {
+		shortest = min(shortest, d)
+	}
+	return shortest
 }
 
 type StreamSource[T flow.MessageData] struct {
@@ -152,6 +179,8 @@ type StreamSource[T flow.MessageData] struct {
 	closing   chan struct{}
 	done      chan struct{}
 	closed    bool
+	started   atomic.Bool // set by the first RunCtx or Close; guards a single lifecycle
+	finishOne sync.Once
 
 	name            string
 	spanName        string
@@ -180,6 +209,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 	tracer trace.Tracer,
 	logger common.Logger,
 ) (*StreamSource[T], error) {
+	// Reject an unusable message type now rather than on every received message.
+	if _, err := newMessageData[T](); err != nil {
+		return nil, err
+	}
 	var err error
 	ss := &StreamSource[T]{
 		spanName:        spanName,
@@ -229,6 +262,11 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			ss.logger.Ctx(job.ctx).Error("failed to set message in progress", zap.Error(err), zap.String("stream_source", ss.name))
 			return
 		}
+		// InProgress restarted the broker's ack deadline once. processAckWait is the budget
+		// for everything from here on, including waiting for downstream to take the message,
+		// so the message is settled before the broker redelivers it.
+		timeout := time.NewTimer(ss.config.processAckWait)
+		defer timeout.Stop()
 
 		msg, err := LoadNatsMessage[T](job.jsMsg)
 		if err != nil {
@@ -304,10 +342,16 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			return // Exit worker goroutine
 		case ss.out <- msg:
 			ss.logger.Ctx(msgSpanCtx).Debug("message send to output channel", zap.String("stream_source", ss.name))
+		case <-timeout.C:
+			// Downstream did not take the message within processAckWait: give it back
+			// rather than hold it past the broker's ack deadline.
+			ss.logger.Ctx(msgSpanCtx).Warn("message not taken by downstream within process ack wait; nacking", zap.String("stream_source", ss.name))
+			attrs = append(attrs, attribute.String("stream_source.message.result", "enqueue_timeout"))
+			if err := job.jsMsg.Nak(); err != nil {
+				ss.logger.Ctx(msgSpanCtx).Error("cannot send JetStream Nak after enqueue timeout", zap.Error(err), zap.String("stream_source", ss.name))
+			}
+			return
 		}
-
-		timeout := time.NewTimer(ss.config.processAckWait)
-		defer timeout.Stop()
 
 		select {
 		case <-msgSpanCtx.Done():
@@ -338,8 +382,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			var nakDelay time.Duration = 0 // Default to Nak immediately (delay 0)
 			var retryNum uint64 = 0
 
-			if msg.GetNackDelay() > 0 {
-				nakDelay = msg.GetNackDelay()
+			// A delay set on the message wins over the configured policy: a positive delay,
+			// or TermSignal to terminate it. Zero means "not set".
+			if d := msg.GetNackDelay(); d > 0 || d == TermSignal {
+				nakDelay = d
 				attrs = append(attrs, attribute.String("stream_source.message.msg_delay", nakDelay.String()))
 				attrs = append(attrs, attribute.Int64("stream_source.message.retryNum", int64(retryNum)))
 			} else if ss.config.nakDelay != nil {
@@ -405,6 +451,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			return
 		}
 	}, ants.RoundRobin)
+	if err != nil {
+		ss.cancel()
+		return nil, fmt.Errorf("stream source %q: create worker pool: %w", ss.name, err)
+	}
 
 	return ss, nil
 }
@@ -426,11 +476,48 @@ func (ss *StreamSource[T]) Run() error {
 	return ss.RunCtx(ss.ctx)
 }
 
+// RunCtx starts consuming. It returns the consumer start-up error, if any. The source stops
+// when ctx, the constructor context, or Close ends it; Out() is then closed and Done fires.
+// A source runs at most once.
 func (ss *StreamSource[T]) RunCtx(ctx context.Context) error {
-	go ss.process(ctx) // assuming process takes ctx
+	if !ss.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("stream source %q already started or closed", ss.name)
+	}
+
+	// processCtx is cancelled on shutdown; workers use it to abandon in-flight messages.
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+
+	// The fetch batch size goes first so that an explicit PullMaxMessages pull option wins.
+	var pullOptions []jetstream.PullConsumeOpt
+	if ss.config.fetchBatchSize > 0 {
+		pullOptions = append(pullOptions, jetstream.PullMaxMessages(ss.config.fetchBatchSize))
+	}
+	pullOptions = append(pullOptions, ss.config.pullOptions...)
+
+	consumeContext, err := ss.consumer.Consume(func(msg jetstream.Msg) {
+		job := &streamSourceJob{ctx: processCtx, jsMsg: msg}
+		ss.wg.Add(1)
+		if err := ss.pool.Invoke(job); err != nil {
+			ss.wg.Done()
+			ss.logger.Ctx(processCtx).Error("failed to process message", zap.Error(err), zap.String("stream_source", ss.name))
+			if err := msg.Nak(); err != nil {
+				ss.logger.Ctx(processCtx).Error("failed to NAK unprocessable message", zap.Error(err), zap.String("stream_source", ss.name))
+			}
+			return
+		}
+	}, pullOptions...)
+	if err != nil {
+		cancelProcess()
+		ss.finish()
+		return fmt.Errorf("stream source %q: start consuming: %w", ss.name, err)
+	}
+
+	go ss.process(ctx, cancelProcess, consumeContext)
 	return nil
 }
 
+// Close stops the source and waits, until ctx is done, for consumption and every worker to
+// finish. Out() is closed and the worker pool released once they have.
 func (ss *StreamSource[T]) Close(ctx context.Context) error {
 	ss.closeOnce.Do(func() {
 		ss.mu.Lock()
@@ -440,12 +527,15 @@ func (ss *StreamSource[T]) Close(ctx context.Context) error {
 		ss.cancel()
 	})
 
+	if ss.started.CompareAndSwap(false, true) {
+		// Never run: nothing to stop, just release.
+		ss.finish()
+	}
+
 	select {
 	case <-ss.done:
-		ants.Release()
 		return nil
 	case <-ctx.Done():
-		ants.Release()
 		return ctx.Err()
 	}
 }
@@ -490,47 +580,45 @@ func (ss *StreamSource[T]) Complete() error {
 	return ss.ctx.Err()
 }
 
-func (ss *StreamSource[T]) process(ctx context.Context) {
-	processCtx, cancelProcess := context.WithCancel(context.Background())
-	defer cancelProcess()
-
-	go func() {
-		select {
-		case <-ss.closing:
-			ss.logger.Ctx(ctx).Debug("closing signaling process stop", zap.String("stream_source", ss.name))
-		case <-ctx.Done():
-			ss.logger.Ctx(ctx).Debug("RunCtx cancelled, signaling process stop", zap.String("stream_source", ss.name))
-		case <-ss.ctx.Done():
-			ss.logger.Ctx(ss.ctx).Debug("StreamSource internal context cancelled, signaling process stop", zap.String("stream_source", ss.name))
-		}
-		cancelProcess() // Cancel the processCtx
-	}()
-
-	consumeContext, err := ss.consumer.Consume(func(msg jetstream.Msg) {
-		job := &streamSourceJob{ctx: processCtx, jsMsg: msg}
-		ss.wg.Add(1)
-		if err := ss.pool.Invoke(job); err != nil {
-			ss.wg.Done()
-			ss.logger.Ctx(processCtx).Error("failed to process message", zap.Error(err), zap.String("stream_source", ss.name))
-			if err := msg.Nak(); err != nil {
-				ss.logger.Ctx(processCtx).Error("failed to NAK unprocessable message", zap.Error(err), zap.String("stream_source", ss.name))
-			}
-			return
-		}
-	}, ss.config.pullOptions...)
-	if err != nil {
-		ss.logger.Ctx(processCtx).Error("failed to consume msg from consumer", zap.Error(err), zap.String("stream_source", ss.name))
-		return
+// process waits for a stop signal, then shuts down in order: stop consuming and wait until
+// no callback can run (so nothing calls wg.Add any more), wait for workers, then finish.
+func (ss *StreamSource[T]) process(ctx context.Context, cancelProcess context.CancelFunc, consumeContext jetstream.ConsumeContext) {
+	select {
+	case <-ss.closing:
+		ss.logger.Ctx(ctx).Debug("closing signaling process stop", zap.String("stream_source", ss.name))
+	case <-ctx.Done():
+		ss.logger.Ctx(ctx).Debug("RunCtx cancelled, signaling process stop", zap.String("stream_source", ss.name))
+	case <-ss.ctx.Done():
+		ss.logger.Ctx(ss.ctx).Debug("StreamSource internal context cancelled, signaling process stop", zap.String("stream_source", ss.name))
 	}
 
-	defer func() {
-		consumeContext.Drain()
-	}()
+	cancelProcess()
+	consumeContext.Stop()
+	select {
+	case <-consumeContext.Closed():
+	case <-time.After(ss.config.processAckWait):
+		// Closing Out() before the consumer has stopped could let a late callback start a
+		// worker that sends on a closed channel, so keep waiting. Close(ctx) still honours ctx.
+		ss.logger.Ctx(ss.ctx).Warn("consumer has not reported closed yet; still waiting", zap.String("stream_source", ss.name))
+		<-consumeContext.Closed()
+	}
 
-	<-processCtx.Done()
 	ss.wg.Wait()
-	ss.logger.Ctx(processCtx).Debug("process finished")
-	close(ss.done)
+	ss.logger.Ctx(ss.ctx).Debug("process finished", zap.String("stream_source", ss.name))
+	ss.finish()
+}
+
+// finish releases the worker pool, then closes Out() and done. It runs once, after no worker
+// can send on Out() any more. The pool is released first so that anyone woken by done
+// (Close, AwaitCompletion) sees a fully stopped source.
+func (ss *StreamSource[T]) finish() {
+	ss.finishOne.Do(func() {
+		if err := ss.pool.ReleaseTimeout(2 * time.Second); err != nil {
+			ss.logger.Ctx(ss.ctx).Warn("stream source pool release", zap.Error(err), zap.String("stream_source", ss.name))
+		}
+		close(ss.out)
+		close(ss.done)
+	})
 }
 
 var _ flow.Source = (*StreamSource[flow.MessageData])(nil)

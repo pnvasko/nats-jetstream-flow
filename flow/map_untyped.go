@@ -2,11 +2,13 @@ package flow
 
 import (
 	"context"
+	"fmt"
 	"github.com/panjf2000/ants/v2"
 	"github.com/pnvasko/nats-jetstream-flow/common"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +38,15 @@ func WithMapUnTypedAwaitCompletion(td time.Duration) MapUnTypedOption {
 type MapUnTyped struct {
 	ctx context.Context
 	wg  sync.WaitGroup
+	// started guards against a second processing loop: each loop closes out and releases
+	// the pool when it ends, so two would double-close out.
+	started atomic.Bool
+	// stopped is closed when the processing loop exits; abandoned is closed when the
+	// downstream stops reading, which stops the loop and the workers.
+	stopped       <-chan struct{}
+	markStopped   func()
+	abandoned     <-chan struct{}
+	markAbandoned func()
 
 	in  chan any
 	out chan any
@@ -60,11 +71,14 @@ func NewMapUnTyped(baseCtx context.Context, mapFunction func(any) (any, error), 
 		in:                 make(chan any),
 		out:                make(chan any),
 		mapPoolSize:        DefaultPoolSize,
-		mapPoolSizePerPool: DefaultPoolSizePerPool,
+		mapPoolSizePerPool: poolSizeOrDefault(poolSizePerPool, DefaultPoolSizePerPool),
 		awaitCompletion:    defaultSinkAwaitCompletion,
 		tracer:             tracer,
 		logger:             logger,
 	}
+
+	m.stopped, m.markStopped = newSignal()
+	m.abandoned, m.markAbandoned = newSignal()
 
 	for _, opt := range opts {
 		err = opt(m)
@@ -82,6 +96,8 @@ func NewMapUnTyped(baseCtx context.Context, mapFunction func(any) (any, error), 
 		}
 		select {
 		case <-m.ctx.Done():
+			return
+		case <-m.abandoned:
 			return
 		case <-time.After(m.awaitCompletion):
 			m.logger.Ctx(m.ctx).Error("map function timeout")
@@ -121,19 +137,33 @@ func (m *MapUnTyped) Run() error {
 	return m.RunCtx(m.ctx)
 }
 
+// RunCtx starts the processing loop. It may be called once; later calls return an error.
 func (m *MapUnTyped) RunCtx(ctx context.Context) error {
+	if !m.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("untyped map is already running")
+	}
 	go m.process(ctx)
 	return nil
 }
 
+// Stopped is closed once the processing loop has exited and no longer reads In().
+func (m *MapUnTyped) Stopped() <-chan struct{} {
+	return m.stopped
+}
+
+// transmit forwards the map's output to in and closes in when the output ends, so end of
+// stream reaches the next stage. in must have no other producer.
+// It gives up if in stops reading or the map's context ends, and then stops the map.
 func (m *MapUnTyped) transmit(in Input) {
-	for elm := range m.Out() {
-		in.In() <- elm
+	defer close(in.In())
+	if !forward(m, in, m.ctx.Done()) {
+		m.markAbandoned()
 	}
 }
 
 func (m *MapUnTyped) process(ctx context.Context) {
 	defer func() {
+		m.markStopped()
 		if r := recover(); r != nil {
 			m.logger.Ctx(ctx).Sugar().Errorf("Map function panic %v:", r)
 		}
@@ -149,6 +179,8 @@ func (m *MapUnTyped) process(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-m.ctx.Done():
+			return
+		case <-m.abandoned:
 			return
 		case elm, ok := <-m.in:
 			if !ok {

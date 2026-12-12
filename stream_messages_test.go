@@ -480,3 +480,99 @@ func TestMessageMarshalUnmarshal(t *testing.T) {
 	assert.Equal(t, testMetadataValue, msg1.GetMessageMetadata(testMetadataKey))
 	assert.Equal(t, msg.Payload(), msg1.Payload())
 }
+
+func TestMessageDoneIsPerMessage(t *testing.T) {
+	first, err := NewMessage("first", []byte("1"))
+	require.NoError(t, err)
+	second, err := NewMessage("second", []byte("2"))
+	require.NoError(t, err)
+
+	firstDone := first.Done()
+	secondDone := second.Done()
+
+	require.True(t, second.Ack())
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("second.Done() must close when second is acked")
+	}
+	select {
+	case <-firstDone:
+		t.Fatal("first.Done() must stay open when only second is acked")
+	default:
+	}
+
+	require.True(t, first.Nack())
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first.Done() must close when first is nacked")
+	}
+}
+
+func TestMessageDoneAfterAck(t *testing.T) {
+	msg, err := NewMessage("late", []byte("x"))
+	require.NoError(t, err)
+	require.True(t, msg.Ack())
+	select {
+	case <-msg.Done():
+	default:
+		t.Fatal("Done() requested after Ack must already be closed")
+	}
+}
+
+func TestMessageWithAckSentTypeClosesChannels(t *testing.T) {
+	msg, err := NewMessage("pre-acked", []byte("x"), WithAckSentType(Ack))
+	require.NoError(t, err)
+	select {
+	case <-msg.Acked():
+	default:
+		t.Fatal("Acked() must be closed for a message created as acked")
+	}
+	select {
+	case <-msg.Done():
+	default:
+		t.Fatal("Done() must be closed for a message created as acked")
+	}
+}
+
+// ASTRA-3: Messages.Copy must not change the original message.
+func TestMessagesCopyLeavesOriginalCancellable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), "k", "v"))
+	original, err := NewMessage("orig", []byte("p"))
+	require.NoError(t, err)
+	original.SetContext(ctx)
+
+	part, err := NewMessage("part", []byte("q"))
+	require.NoError(t, err)
+	batch := flow.NewMessages(original)
+	batch.Messages = append(batch.Messages, part)
+
+	cp := batch.Copy()
+	cancel()
+
+	select {
+	case <-original.Context().Done():
+	default:
+		t.Fatal("the original message must still be cancelled by its own context after Copy")
+	}
+	require.Same(t, original, batch.OriginalMessage, "Copy must not replace the source batch's original")
+
+	require.NoError(t, cp.OriginalMessage.Context().Err(), "the copy's view must be detached from cancellation")
+	require.Equal(t, "v", cp.OriginalMessage.Context().Value("k"), "the detached context keeps its values")
+	require.Equal(t, "orig", cp.OriginalMessage.Uuid())
+
+	// The view still acts on the original message.
+	require.True(t, cp.OriginalMessage.Ack())
+	select {
+	case <-original.Acked():
+	default:
+		t.Fatal("acking through the copy must ack the original message")
+	}
+	unwrapped := cp.OriginalMessage.(interface{ Unwrap() flow.Message }).Unwrap()
+	require.Same(t, original, unwrapped)
+
+	// The copy has its own slice.
+	cp.Messages[0] = nil
+	require.Same(t, part, batch.Messages[0])
+}

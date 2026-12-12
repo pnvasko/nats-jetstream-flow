@@ -3,6 +3,7 @@ package flow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ type splitFlowTask struct {
 
 type SplitFlowHandlers map[string]*SplitFlowPredicateHandler
 
+// SplitFlowPredicateHandler routes the elements matching Predicate into Flow.
 type SplitFlowPredicateHandler struct {
 	Predicate func(any) bool
 	Flow      *SubFlowDefinition
@@ -44,6 +46,7 @@ type SplitFlowPredicateHandler struct {
 // Option configures a SplitByPredicateFlow.
 type Option func(*SplitByPredicateFlow)
 
+// WithTimeout bounds how long dispatching one element may wait for a sub-flow to accept it.
 func WithTimeout(d time.Duration) Option {
 	return func(sf *SplitByPredicateFlow) { sf.timeout = d }
 }
@@ -56,6 +59,14 @@ func WithSinkAwaitTimeout(d time.Duration) Option {
 	return func(sf *SplitByPredicateFlow) { sf.sinkAwaitTimeout = d }
 }
 
+// SplitByPredicateFlow routes each input element to the sub-flows whose predicate matches
+// and merges everything the sub-flows emit onto Out(). A sub-flow may emit any number of
+// outputs per input, including none; outputs are not paired with inputs.
+//
+// The flow owns its sub-flows' inputs. When its own input is closed (or its context ends,
+// or its downstream stops reading) it waits for in-flight dispatches, closes each sub-flow's
+// input once, drains each sub-flow's output until it closes, calls each sub-flow's Close,
+// and only then closes Out(). A sub-flow must close its output once its input is closed.
 type SplitByPredicateFlow struct {
 	ctx              context.Context
 	in               chan any
@@ -69,6 +80,16 @@ type SplitByPredicateFlow struct {
 
 	wg       sync.WaitGroup // tracks in-flight worker tasks
 	closeOut sync.Once
+
+	subFlows   []*SubFlowDefinition // distinct sub-flows of all handlers
+	collectors sync.WaitGroup       // one collect goroutine per sub-flow
+
+	// stopped is closed when stream exits; abandoned is closed when transmit gives up
+	// because the downstream stopped reading, which stops stream and the workers.
+	stopped       <-chan struct{}
+	markStopped   func()
+	abandoned     <-chan struct{}
+	markAbandoned func()
 }
 
 func NewSplitByPredicateFlow(
@@ -77,6 +98,10 @@ func NewSplitByPredicateFlow(
 	logger common.Logger,
 	opts ...Option,
 ) (*SplitByPredicateFlow, error) {
+	subFlows, err := distinctSubFlows(handlers)
+	if err != nil {
+		return nil, err
+	}
 	sf := &SplitByPredicateFlow{
 		ctx:              ctx,
 		in:               make(chan any, DefaultChanBufferSize),
@@ -86,10 +111,13 @@ func NewSplitByPredicateFlow(
 		timeout:          DefaultTimeout,
 		sinkAwaitTimeout: DefaultSinkAwaitTimeout,
 		matchMode:        MatchAll,
+		subFlows:         subFlows,
 	}
 	for _, opt := range opts {
 		opt(sf)
 	}
+	sf.stopped, sf.markStopped = newSignal()
+	sf.abandoned, sf.markAbandoned = newSignal()
 
 	pool, err := ants.NewMultiPoolWithFunc(
 		DefaultPoolSize,
@@ -102,53 +130,83 @@ func NewSplitByPredicateFlow(
 	}
 	sf.pool = pool
 
+	sf.collectors.Add(len(sf.subFlows))
+	for _, sub := range sf.subFlows {
+		go sf.collect(sub)
+	}
 	go sf.stream()
 	return sf, nil
 }
 
-// worker is the per-task function executed by the ants pool.
-// It must not block indefinitely: every channel op is guarded by ctx + timeout.
+// distinctSubFlows validates the handlers and returns their sub-flows, each once even if
+// several handlers share it.
+func distinctSubFlows(handlers SplitFlowHandlers) ([]*SubFlowDefinition, error) {
+	seen := make(map[*SubFlowDefinition]bool)
+	var subFlows []*SubFlowDefinition
+	for key, handler := range handlers {
+		if handler == nil || handler.Flow == nil || handler.Flow.Input == nil || handler.Flow.Flow == nil {
+			return nil, fmt.Errorf("split flow handler %q: sub-flow with Input and Flow is required", key)
+		}
+		if handler.Predicate == nil && key != DefaultPredicateHandlerKey {
+			return nil, fmt.Errorf("split flow handler %q: predicate is required", key)
+		}
+		if !seen[handler.Flow] {
+			seen[handler.Flow] = true
+			subFlows = append(subFlows, handler.Flow)
+		}
+	}
+	return subFlows, nil
+}
+
+// collect forwards everything sub emits to Out() until sub's output closes or the flow is
+// cancelled or abandoned.
+func (sf *SplitByPredicateFlow) collect(sub *SubFlowDefinition) {
+	defer sf.collectors.Done()
+	for {
+		select {
+		case <-sf.ctx.Done():
+			return
+		case <-sf.abandoned:
+			return
+		case v, ok := <-sub.Out():
+			if !ok {
+				return
+			}
+			select {
+			case sf.out <- v:
+			case <-sf.ctx.Done():
+				return
+			case <-sf.abandoned:
+				return
+			}
+		}
+	}
+}
+
+// worker hands one element to a sub-flow's input. Outputs are picked up by collect, so a
+// sub-flow may emit any number of them. The send gives up when the sub-flow stops reading,
+// the flow is cancelled or abandoned, or the dispatch timeout expires.
 func (sf *SplitByPredicateFlow) worker(im interface{}) {
 	defer sf.wg.Done()
 
 	task, ok := im.(*splitFlowTask)
 	if !ok {
 		sf.logger.Ctx(sf.ctx).Error("failed to cast pool argument to *splitFlowTask",
-			zap.String("got_type", typeName(im)))
+			zap.String("got_type", fmt.Sprintf("%T", im)))
 		return
 	}
 
-	taskCtx, cancel := context.WithTimeout(sf.ctx, sf.timeout)
-	defer cancel()
-
-	// 1) Send into the sub-flow's input — guarded so we never block forever
-	//    if the sub-flow is full or shut down.
+	timer := time.NewTimer(sf.timeout)
+	defer timer.Stop()
+	input := task.Handler.Flow.Input
 	select {
-	case task.Handler.Flow.Input.In() <- task.Data:
-	case <-taskCtx.Done():
-		sf.logger.Ctx(sf.ctx).Error("timeout/cancel sending to sub-flow input",
-			zap.Error(taskCtx.Err()),
-			zap.Any("element", task.Data))
-		return
-	}
-
-	// 2) Receive from the sub-flow's output and forward downstream —
-	//    both halves of the forward are guarded.
-	select {
-	case out, ok := <-task.Handler.Flow.Flow.Out():
-		if !ok {
-			return // sub-flow closed
-		}
-		select {
-		case sf.out <- out:
-		case <-taskCtx.Done():
-			sf.logger.Ctx(sf.ctx).Error("timeout/cancel forwarding to out",
-				zap.Error(taskCtx.Err()))
-		}
-	case <-taskCtx.Done():
-		sf.logger.Ctx(sf.ctx).Error("timeout/cancel receiving from sub-flow out",
-			zap.Error(taskCtx.Err()),
-			zap.Any("element", task.Data))
+	case input.In() <- task.Data:
+	case <-stoppedOf(input):
+		sf.logger.Ctx(sf.ctx).Warn("sub-flow stopped; element dropped", zap.Any("element", task.Data))
+	case <-sf.ctx.Done():
+	case <-sf.abandoned:
+	case <-timer.C:
+		sf.logger.Ctx(sf.ctx).Error("timeout sending to sub-flow input", zap.Any("element", task.Data))
 	}
 }
 
@@ -173,26 +231,48 @@ func (sf *SplitByPredicateFlow) To(sink Sink) {
 // be coordinated at a higher level — we do NOT silently swallow double-close.
 func (sf *SplitByPredicateFlow) transmit(target Input) {
 	defer close(target.In())
-	for element := range sf.Out() {
-		select {
-		case target.In() <- element:
-		case <-sf.ctx.Done():
-			return
-		}
+	if !forward(sf, target, sf.ctx.Done()) {
+		sf.markAbandoned()
 	}
+}
+
+// Stopped is closed once the flow no longer reads In(): its context was cancelled, its
+// input was closed, or its downstream stopped reading.
+func (sf *SplitByPredicateFlow) Stopped() <-chan struct{} {
+	return sf.stopped
 }
 
 func (sf *SplitByPredicateFlow) stream() {
 	defer func() {
-		// Wait for all dispatched worker tasks to finish before closing out.
-		// This is what prevents "send on closed channel" panics.
+		sf.markStopped()
+		// No dispatch may still be sending into a sub-flow input when it is closed.
 		sf.wg.Wait()
+		for _, sub := range sf.subFlows {
+			close(sub.Input.In())
+		}
+		// Let every sub-flow finish and drain its outputs, then release it. Only after
+		// the collectors are done can out be closed without a send on a closed channel.
+		sf.collectors.Wait()
+		for _, sub := range sf.subFlows {
+			if sub.Close == nil {
+				continue
+			}
+			if err := sub.Close(); err != nil {
+				sf.logger.Ctx(sf.ctx).Warn("sub-flow close", zap.Error(err))
+			}
+		}
 		sf.closeOut.Do(func() { close(sf.out) })
+		// No task can be submitted any more: release this flow's own pool.
+		if err := sf.pool.ReleaseTimeout(2 * time.Second); err != nil {
+			sf.logger.Ctx(sf.ctx).Warn("split flow pool release", zap.Error(err))
+		}
 	}()
 
 	for {
 		select {
 		case <-sf.ctx.Done():
+			return
+		case <-sf.abandoned:
 			return
 		case element, ok := <-sf.in:
 			if !ok {
@@ -239,14 +319,4 @@ func (sf *SplitByPredicateFlow) invoke(handler *SplitFlowPredicateHandler, eleme
 			return
 		}
 	}
-}
-
-// typeName is a small helper that avoids importing reflect at the top level
-// just for an error message.
-func typeName(v any) string {
-	if v == nil {
-		return "<nil>"
-	}
-	// %T via fmt would also work; keeping zero deps in hot path.
-	return ""
 }

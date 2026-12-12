@@ -2,6 +2,8 @@ package flow
 
 import "sync"
 
+// Merge forwards the elements of every outlet to one flow, and closes its input once all
+// outlets are closed or the merged flow has stopped reading.
 func Merge(outlets ...Flow) Flow {
 	merged := NewPassThrough()
 	var wg sync.WaitGroup
@@ -9,10 +11,8 @@ func Merge(outlets ...Flow) Flow {
 
 	for _, out := range outlets {
 		go func(outlet Outlet) {
-			for element := range outlet.Out() {
-				merged.In() <- element
-			}
-			wg.Done()
+			defer wg.Done()
+			forward(outlet, merged, nil)
 		}(out)
 	}
 

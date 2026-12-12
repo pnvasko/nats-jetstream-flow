@@ -2,8 +2,8 @@ package nats_jetstream_flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/panjf2000/ants/v2"
 	"github.com/pnvasko/nats-jetstream-flow/common"
@@ -11,7 +11,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,8 +28,6 @@ type StreamSinkConfig struct {
 	*StreamConfig
 	sendPoolSize        int
 	sendPoolSizePerPool int
-	drainConn           bool          // Determines whether to drain the connection when the upstream is closed.
-	pubOpts             []nats.PubOpt // PubOpt configures options for publishing JetStream messages.
 }
 
 type StreamSinkConfigOption func(*StreamSinkConfig) error
@@ -55,8 +55,6 @@ func NewStreamSinkConfig(config StreamConfiguration, opts ...StreamSinkConfigOpt
 		StreamConfig:        streamConfig,
 		sendPoolSize:        flow.DefaultPoolSize,
 		sendPoolSizePerPool: flow.DefaultPoolSizePerPool,
-		drainConn:           true,
-		pubOpts:             []nats.PubOpt{},
 	}
 
 	for _, opt := range opts {
@@ -81,6 +79,7 @@ type StreamSinkProducer[T flow.Message] struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+	started   atomic.Bool
 
 	config *StreamSinkConfig
 	stream jetstream.Stream
@@ -163,30 +162,51 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 			return
 		}
 	}, ants.RoundRobin)
+	if err != nil {
+		ss.cancel()
+		return nil, fmt.Errorf("stream sink %q: create consume pool: %w", ss.name, err)
+	}
 
 	ss.completePool, err = ants.NewMultiPoolWithFunc(ss.sendPoolSize, ss.sendPoolSizePerPool, func(im interface{}) {
 		defer ss.wg.Done()
-		messages, ok := im.(*flow.Messages)
+		task, ok := im.(*completionTask)
 		if !ok {
-			ss.logger.Ctx(ss.ctx).Sugar().Errorf("stream sink complete input not *Future type [%T]", im)
+			ss.logger.Ctx(ss.ctx).Sugar().Errorf("stream sink complete input not *completionTask type [%T]", im)
 			return
 		}
-		msgCompleteSpanCtx, msgCompleteSpan := ss.tracer.Start(ctx, fmt.Sprintf("%s.message.complete", ss.spanName))
+		defer task.release()
+		messages := task.messages
+		msgCompleteSpanCtx, msgCompleteSpan := ss.tracer.Start(task.ctx, fmt.Sprintf("%s.message.complete", ss.spanName))
 
+		// The input is settled only once the completion handler has finished: acked if it
+		// succeeded, nacked (so it is redelivered) if it returned an error or panicked.
+		var completeErr error
 		defer func() {
 			if x := recover(); x != nil {
-				ss.logger.Ctx(ss.ctx).Error("complete future error", zap.Error(fmt.Errorf("%v", x)))
+				completeErr = fmt.Errorf("complete handler panic: %v", x)
 			}
+			if completeErr != nil {
+				msgCompleteSpan.SetStatus(codes.Error, completeErr.Error())
+				ss.logger.Ctx(ss.ctx).Error("stream sink completion failed; nacking input", zap.Error(completeErr), zap.String("sink", ss.name))
+			}
+			ss.settle(messages.OriginalMessage, completeErr)
 			msgCompleteSpan.End()
 		}()
 
-		if err := ss.completeHandler(msgCompleteSpanCtx, messages); err != nil {
-			msgCompleteSpan.SetStatus(codes.Error, err.Error())
-			return
-		}
+		completeErr = ss.completeHandler(msgCompleteSpanCtx, messages)
 	}, ants.RoundRobin)
+	if err != nil {
+		_ = ss.consumePool.ReleaseTimeout(time.Second)
+		ss.cancel()
+		return nil, fmt.Errorf("stream sink %q: create complete pool: %w", ss.name, err)
+	}
 
 	return ss, nil
+}
+
+// Stopped is closed once the processing loop has exited and no longer reads In().
+func (ss *StreamSinkProducer[T]) Stopped() <-chan struct{} {
+	return ss.done
 }
 
 func (ss *StreamSinkProducer[T]) Name() string {
@@ -198,6 +218,9 @@ func (ss *StreamSinkProducer[T]) Run() error {
 }
 
 func (ss *StreamSinkProducer[T]) RunCtx(ctx context.Context) error {
+	if !ss.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("stream sink %q is already running", ss.name)
+	}
 	go ss.process(ctx)
 	return nil
 }
@@ -206,16 +229,47 @@ func (ss *StreamSinkProducer[T]) In() chan<- any {
 	return ss.in
 }
 
+// AwaitCompletion waits until the input has ended (the processing loop has exited) and every
+// consume and completion task it submitted has finished, so every input has been settled.
 func (ss *StreamSinkProducer[T]) AwaitCompletion(timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case <-ss.done:
+	case <-timer.C:
+		return fmt.Errorf("stream sink %q: timeout after %s waiting for input to end", ss.name, timeout)
+	}
+
+	// The loop has exited, so nothing calls wg.Add any more and waiting on wg is safe.
+	tasksDone := make(chan struct{})
+	go func() {
+		ss.wg.Wait()
+		close(tasksDone)
+	}()
+	select {
+	case <-tasksDone:
 		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("await completion timeout")
+	case <-timer.C:
+		return fmt.Errorf("stream sink %q: timeout after %s waiting for submitted tasks", ss.name, timeout)
 	}
 }
 
+// Close stops the sink from taking new input, then waits until the processing loop has
+// exited and every submitted consume/complete task has finished, or until ctx is done.
 func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
+	ss.closeOnce.Do(func() { ss.cancel() })
+
+	// Wait for the processing loop first: once it has exited nothing calls wg.Add,
+	// so waiting on wg afterwards is safe.
+	if ss.started.Load() {
+		select {
+		case <-ss.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	waitChan := make(chan struct{})
 	go func() {
 		ss.wg.Wait()
@@ -223,14 +277,91 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 	}()
 
 	select {
-	case <-ctx.Done():
-		ss.closeOnce.Do(func() { ss.cancel() })
-		return ctx.Err()
 	case <-waitChan:
-		<-ss.done
-		ss.closeOnce.Do(func() { ss.cancel() })
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	// No more work can be submitted: release this sink's own pools. Every task has returned
+	// by now; a slow release only means ants' idle worker goroutines are still winding down,
+	// so log it rather than fail Close.
+	timeout := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = max(time.Until(deadline), time.Millisecond)
+	}
+	if err := errors.Join(
+		ignorePoolClosed(ss.consumePool.ReleaseTimeout(timeout)),
+		ignorePoolClosed(ss.completePool.ReleaseTimeout(timeout)),
+	); err != nil {
+		ss.logger.Ctx(ss.ctx).Warn("stream sink: pool release did not finish in time", zap.Error(err), zap.String("sink", ss.name))
+	}
+	return nil
+}
+
+// submitCompletion hands msgs to the completion pool. If it cannot be submitted, the input
+// is nacked so it is redelivered, and false is returned.
+func (ss *StreamSinkProducer[T]) submitCompletion(ctx context.Context, msgs *flow.Messages) bool {
+	// Like the consume handlers, the completion handler runs in the input message's context
+	// (so its span joins the message's trace) and is cancelled when the sink stops or the
+	// RunCtx context ends; it then fails and the input is nacked for redelivery.
+	var parent context.Context
+	if msgs.OriginalMessage != nil {
+		parent = msgs.OriginalMessage.Context()
+	}
+	taskCtx, release := flow.LinkContext(parent, ctx, ss.ctx)
+	task := &completionTask{ctx: taskCtx, release: release, messages: msgs}
+
+	ss.wg.Add(1)
+	if err := ss.completePool.Invoke(task); err != nil {
+		release()
+		ss.wg.Done()
+		ss.logger.Ctx(ctx).Warn("stream sink failed to submit completion; nacking input", zap.Error(err), zap.String("sink", ss.name))
+		ss.settle(msgs.OriginalMessage, err)
+		return false
+	}
+	return true
+}
+
+// completionTask is one completion handler call: the processed messages and the context
+// the handler runs in, released once it returns.
+type completionTask struct {
+	ctx      context.Context
+	release  func()
+	messages *flow.Messages
+}
+
+// settle acks the input message after a successful completion, or nacks it otherwise.
+func (ss *StreamSinkProducer[T]) settle(msg flow.Message, err error) {
+	if msg == nil {
+		return
+	}
+	if err == nil {
+		if !msg.Ack() {
+			ss.logger.Ctx(ss.ctx).Error("failed to Ack message: it was already nacked", zap.String("sink", ss.name))
+		}
+		return
+	}
+	if !msg.Nack() {
+		ss.logger.Ctx(ss.ctx).Error("failed to Nack message: it was already acked", zap.String("sink", ss.name))
+	}
+}
+
+// rejectMistyped nacks an input that holds a message of a type this sink does not handle,
+// so it is settled instead of being left to time out; the sink keeps processing.
+func (ss *StreamSinkProducer[T]) rejectMistyped(ctx context.Context, input flow.Message, got any) {
+	ss.logger.Ctx(ctx).Error("stream sink received a message of the wrong type; nacking input",
+		zap.String("sink", ss.name), zap.Stringer("want", reflect.TypeOf((*T)(nil)).Elem()), zap.String("got", fmt.Sprintf("%T", got)))
+	if input != nil && !input.Nack() {
+		ss.logger.Ctx(ctx).Error("failed to Nack message: it was already acked", zap.String("sink", ss.name))
+	}
+}
+
+// ignorePoolClosed treats releasing an already-released pool as success, so Close is idempotent.
+func ignorePoolClosed(err error) error {
+	if errors.Is(err, ants.ErrPoolClosed) {
 		return nil
 	}
+	return err
 }
 
 func (ss *StreamSinkProducer[T]) Complete() error {
@@ -262,27 +393,28 @@ LOOP:
 				msgs.Messages = append(msgs.Messages, message)
 				mm, ok := msgs.Messages[0].(T)
 				if !ok {
-					ss.logger.Ctx(ctx).Warn("stream sink build message")
-					break LOOP
+					// This input can never be processed here; reject it and keep serving the rest.
+					ss.rejectMistyped(ctx, message, message)
+					continue LOOP
 				}
-				future := flow.NewFuture[T](mm.Context(), mm)
+				// The handler's context also ends when the sink stops or the RunCtx context
+				// ends; Await then returns, and the input is nacked for redelivery.
+				jobCtx, release := flow.LinkContext(mm.Context(), ctx, ss.ctx)
+				future := flow.NewFuture[T](jobCtx, mm)
 				futures = append(futures, future)
 				ss.wg.Add(1)
 				if err := ss.consumePool.Invoke(future); err != nil {
+					ss.wg.Done()
 					ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input message", zap.Error(err))
 					future.CloseInner()
+					release()
 					return
 				}
 				errs := futures.Await()
+				release()
 				if len(errs) == 0 {
-					message.Done()
-					if ok := message.Ack(); !ok {
-						ss.logger.Ctx(ctx).Sugar().Errorf("failed to Ack message")
-					}
-					flowMsg := flow.NewMessages(message)
-					ss.wg.Add(1)
-					if err := ss.completePool.Invoke(flowMsg); err != nil {
-						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
+					// Acked by the completion worker once the completion handler succeeds.
+					if !ss.submitCompletion(ctx, msgs.Copy()) {
 						return
 					}
 				} else {
@@ -296,32 +428,44 @@ LOOP:
 				}
 			case *flow.Messages:
 				var futures flow.Futures[T]
+				var releases []func()
+				releaseAll := func() {
+					for _, release := range releases {
+						release()
+					}
+				}
+				// Check every part before starting any handler, so a mistyped part rejects the
+				// whole input without leaving earlier parts running.
+				parts := make([]T, 0, len(message.Messages))
 				for _, m := range message.Messages {
 					mm, ok := m.(T)
 					if !ok {
-						ss.logger.Ctx(ctx).Warn("stream sink build message")
-						break LOOP
+						ss.rejectMistyped(ctx, message.OriginalMessage, m)
+						continue LOOP
 					}
-
-					future := flow.NewFuture[T](mm.Context(), mm)
+					parts = append(parts, mm)
+				}
+				for _, mm := range parts {
+					// See the single-message path: stopping the sink cancels the handler.
+					jobCtx, release := flow.LinkContext(mm.Context(), ctx, ss.ctx)
+					releases = append(releases, release)
+					future := flow.NewFuture[T](jobCtx, mm)
 					futures = append(futures, future)
 					ss.wg.Add(1)
 					if err := ss.consumePool.Invoke(future); err != nil {
+						ss.wg.Done()
 						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
 						future.CloseInner()
+						releaseAll()
 						return
 					}
 				}
 				errs := futures.Await()
+				releaseAll()
 				// todo. select func for Ack or Nack by error
 				if len(errs) == 0 {
-					completeMessage := message.Copy()
-					if ok := message.OriginalMessage.Ack(); !ok {
-						ss.logger.Ctx(ctx).Sugar().Errorf("failed to Ack message")
-					}
-					ss.wg.Add(1)
-					if err := ss.completePool.Invoke(completeMessage); err != nil {
-						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
+					// Acked by the completion worker once the completion handler succeeds.
+					if !ss.submitCompletion(ctx, message.Copy()) {
 						return
 					}
 				} else {
@@ -345,3 +489,4 @@ LOOP:
 }
 
 var _ flow.Sink = (*StreamSinkProducer[flow.Message])(nil)
+var _ flow.Stoppable = (*StreamSinkProducer[flow.Message])(nil)

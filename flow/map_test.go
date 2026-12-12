@@ -48,7 +48,10 @@ func TestMapMessage(t *testing.T) {
 			To(sink)
 	}()
 
-	outputValues := ReadSlice[string](ctx, sink.Out())
+	// ctx's deadline is what closes the input, so read with a separate, longer deadline.
+	readCtx, readCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readCancel()
+	outputValues := ReadSlice[string](readCtx, sink.Out())
 	assert.Equal(t, len(inputValues), len(outputValues))
 
 	for _, iv := range inputValues {

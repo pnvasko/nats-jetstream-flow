@@ -50,8 +50,13 @@ func WithCleanupTTL[T interface{ setCleanupTTL(time.Duration) }](ttl time.Durati
 	}
 }
 
+// WithMaxRetryAttempts sets how many times a conflicting update is attempted. It must be at
+// least 1: unlike Mutex retries, 0 does not mean unlimited here.
 func WithMaxRetryAttempts[T interface{ setMaxRetryAttempts(int) }](n int) StoreOption[T] {
 	return func(s T) error {
+		if n < 1 {
+			return fmt.Errorf("max retry attempts must be at least 1, got %d", n)
+		}
 		s.setMaxRetryAttempts(n)
 		return nil
 	}

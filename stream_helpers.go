@@ -14,8 +14,20 @@ import (
 	"strings"
 )
 
-func newT[T any]() T {
-	return *new(T)
+// newMessageData returns a new, empty T to unmarshal a payload into. T must be a pointer to
+// a concrete type, as generated protobuf messages are: for any other type UnmarshalVT could
+// not fill the value the message carries (a value receiver only sees a copy), so it is
+// rejected with an error.
+func newMessageData[T flow.MessageData]() (T, error) {
+	var zero T
+	typ := reflect.TypeOf((*T)(nil)).Elem()
+	switch {
+	case typ.Kind() == reflect.Interface:
+		return zero, fmt.Errorf("message data type %s is an interface; use a concrete pointer type", typ)
+	case typ.Kind() != reflect.Pointer:
+		return zero, fmt.Errorf("message data type %s must be a pointer type, such as *%s", typ, typ)
+	}
+	return reflect.New(typ.Elem()).Interface().(T), nil
 }
 
 func NewNatsMessage(msg flow.Message) (*nats.Msg, error) {
@@ -52,14 +64,10 @@ func LoadNatsMessage[T flow.MessageData](jsMsg jetstream.Msg) (flow.Message, err
 		return nil, err
 	}
 
-	var tv T
-	tvElm := reflect.ValueOf(&tv).Elem()
-	if tvElm.IsNil() {
-		// If it's a pointer type, initialize it
-		tvElm.Set(reflect.New(tvElm.Type().Elem()))
+	tv, err := newMessageData[T]()
+	if err != nil {
+		return nil, err
 	}
-	// tv := newT[T]()
-	// tv := new(T)
 	err = tv.UnmarshalVT(msg.Payload())
 	if err != nil {
 		return nil, fmt.Errorf("cannot unmarshal payload to messge type: %w", err)
