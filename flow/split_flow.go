@@ -188,6 +188,10 @@ func (sf *SplitByPredicateFlow) stream() {
 		// This is what prevents "send on closed channel" panics.
 		sf.wg.Wait()
 		sf.closeOut.Do(func() { close(sf.out) })
+		// No task can be submitted any more: release this flow's own pool.
+		if err := sf.pool.ReleaseTimeout(2 * time.Second); err != nil {
+			sf.logger.Ctx(sf.ctx).Warn("split flow pool release", zap.Error(err))
+		}
 	}()
 
 	for {

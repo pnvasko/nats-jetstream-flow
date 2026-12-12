@@ -2,6 +2,7 @@ package nats_jetstream_flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -165,6 +166,10 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 			return
 		}
 	}, ants.RoundRobin)
+	if err != nil {
+		ss.cancel()
+		return nil, fmt.Errorf("stream sink %q: create consume pool: %w", ss.name, err)
+	}
 
 	ss.completePool, err = ants.NewMultiPoolWithFunc(ss.sendPoolSize, ss.sendPoolSizePerPool, func(im interface{}) {
 		defer ss.wg.Done()
@@ -187,6 +192,11 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 			return
 		}
 	}, ants.RoundRobin)
+	if err != nil {
+		_ = ss.consumePool.ReleaseTimeout(time.Second)
+		ss.cancel()
+		return nil, fmt.Errorf("stream sink %q: create complete pool: %w", ss.name, err)
+	}
 
 	return ss, nil
 }
@@ -243,10 +253,27 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 
 	select {
 	case <-waitChan:
-		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+
+	// No more work can be submitted: release this sink's own pools.
+	timeout := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = max(time.Until(deadline), time.Millisecond)
+	}
+	return errors.Join(
+		ignorePoolClosed(ss.consumePool.ReleaseTimeout(timeout)),
+		ignorePoolClosed(ss.completePool.ReleaseTimeout(timeout)),
+	)
+}
+
+// ignorePoolClosed treats releasing an already-released pool as success, so Close is idempotent.
+func ignorePoolClosed(err error) error {
+	if errors.Is(err, ants.ErrPoolClosed) {
+		return nil
+	}
+	return err
 }
 
 func (ss *StreamSinkProducer[T]) Complete() error {

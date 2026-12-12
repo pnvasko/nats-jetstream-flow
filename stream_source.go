@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -152,6 +153,8 @@ type StreamSource[T flow.MessageData] struct {
 	closing   chan struct{}
 	done      chan struct{}
 	closed    bool
+	started   atomic.Bool // set by the first RunCtx or Close; guards a single lifecycle
+	finishOne sync.Once
 
 	name            string
 	spanName        string
@@ -405,6 +408,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			return
 		}
 	}, ants.RoundRobin)
+	if err != nil {
+		ss.cancel()
+		return nil, fmt.Errorf("stream source %q: create worker pool: %w", ss.name, err)
+	}
 
 	return ss, nil
 }
@@ -426,11 +433,41 @@ func (ss *StreamSource[T]) Run() error {
 	return ss.RunCtx(ss.ctx)
 }
 
+// RunCtx starts consuming. It returns the consumer start-up error, if any. The source stops
+// when ctx, the constructor context, or Close ends it; Out() is then closed and Done fires.
+// A source runs at most once.
 func (ss *StreamSource[T]) RunCtx(ctx context.Context) error {
-	go ss.process(ctx) // assuming process takes ctx
+	if !ss.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("stream source %q already started or closed", ss.name)
+	}
+
+	// processCtx is cancelled on shutdown; workers use it to abandon in-flight messages.
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+
+	consumeContext, err := ss.consumer.Consume(func(msg jetstream.Msg) {
+		job := &streamSourceJob{ctx: processCtx, jsMsg: msg}
+		ss.wg.Add(1)
+		if err := ss.pool.Invoke(job); err != nil {
+			ss.wg.Done()
+			ss.logger.Ctx(processCtx).Error("failed to process message", zap.Error(err), zap.String("stream_source", ss.name))
+			if err := msg.Nak(); err != nil {
+				ss.logger.Ctx(processCtx).Error("failed to NAK unprocessable message", zap.Error(err), zap.String("stream_source", ss.name))
+			}
+			return
+		}
+	}, ss.config.pullOptions...)
+	if err != nil {
+		cancelProcess()
+		ss.finish()
+		return fmt.Errorf("stream source %q: start consuming: %w", ss.name, err)
+	}
+
+	go ss.process(ctx, cancelProcess, consumeContext)
 	return nil
 }
 
+// Close stops the source and waits, until ctx is done, for consumption and every worker to
+// finish. Out() is closed and the worker pool released once they have.
 func (ss *StreamSource[T]) Close(ctx context.Context) error {
 	ss.closeOnce.Do(func() {
 		ss.mu.Lock()
@@ -440,12 +477,15 @@ func (ss *StreamSource[T]) Close(ctx context.Context) error {
 		ss.cancel()
 	})
 
+	if ss.started.CompareAndSwap(false, true) {
+		// Never run: nothing to stop, just release.
+		ss.finish()
+	}
+
 	select {
 	case <-ss.done:
-		ants.Release()
 		return nil
 	case <-ctx.Done():
-		ants.Release()
 		return ctx.Err()
 	}
 }
@@ -490,47 +530,44 @@ func (ss *StreamSource[T]) Complete() error {
 	return ss.ctx.Err()
 }
 
-func (ss *StreamSource[T]) process(ctx context.Context) {
-	processCtx, cancelProcess := context.WithCancel(context.Background())
-	defer cancelProcess()
-
-	go func() {
-		select {
-		case <-ss.closing:
-			ss.logger.Ctx(ctx).Debug("closing signaling process stop", zap.String("stream_source", ss.name))
-		case <-ctx.Done():
-			ss.logger.Ctx(ctx).Debug("RunCtx cancelled, signaling process stop", zap.String("stream_source", ss.name))
-		case <-ss.ctx.Done():
-			ss.logger.Ctx(ss.ctx).Debug("StreamSource internal context cancelled, signaling process stop", zap.String("stream_source", ss.name))
-		}
-		cancelProcess() // Cancel the processCtx
-	}()
-
-	consumeContext, err := ss.consumer.Consume(func(msg jetstream.Msg) {
-		job := &streamSourceJob{ctx: processCtx, jsMsg: msg}
-		ss.wg.Add(1)
-		if err := ss.pool.Invoke(job); err != nil {
-			ss.wg.Done()
-			ss.logger.Ctx(processCtx).Error("failed to process message", zap.Error(err), zap.String("stream_source", ss.name))
-			if err := msg.Nak(); err != nil {
-				ss.logger.Ctx(processCtx).Error("failed to NAK unprocessable message", zap.Error(err), zap.String("stream_source", ss.name))
-			}
-			return
-		}
-	}, ss.config.pullOptions...)
-	if err != nil {
-		ss.logger.Ctx(processCtx).Error("failed to consume msg from consumer", zap.Error(err), zap.String("stream_source", ss.name))
-		return
+// process waits for a stop signal, then shuts down in order: stop consuming and wait until
+// no callback can run (so nothing calls wg.Add any more), wait for workers, then finish.
+func (ss *StreamSource[T]) process(ctx context.Context, cancelProcess context.CancelFunc, consumeContext jetstream.ConsumeContext) {
+	select {
+	case <-ss.closing:
+		ss.logger.Ctx(ctx).Debug("closing signaling process stop", zap.String("stream_source", ss.name))
+	case <-ctx.Done():
+		ss.logger.Ctx(ctx).Debug("RunCtx cancelled, signaling process stop", zap.String("stream_source", ss.name))
+	case <-ss.ctx.Done():
+		ss.logger.Ctx(ss.ctx).Debug("StreamSource internal context cancelled, signaling process stop", zap.String("stream_source", ss.name))
 	}
 
-	defer func() {
-		consumeContext.Drain()
-	}()
+	cancelProcess()
+	consumeContext.Stop()
+	select {
+	case <-consumeContext.Closed():
+	case <-time.After(ss.config.processAckWait):
+		// Closing Out() before the consumer has stopped could let a late callback start a
+		// worker that sends on a closed channel, so keep waiting. Close(ctx) still honours ctx.
+		ss.logger.Ctx(ss.ctx).Warn("consumer has not reported closed yet; still waiting", zap.String("stream_source", ss.name))
+		<-consumeContext.Closed()
+	}
 
-	<-processCtx.Done()
 	ss.wg.Wait()
-	ss.logger.Ctx(processCtx).Debug("process finished")
-	close(ss.done)
+	ss.logger.Ctx(ss.ctx).Debug("process finished", zap.String("stream_source", ss.name))
+	ss.finish()
+}
+
+// finish closes Out() and done, and releases the worker pool. It runs once, after no worker
+// can send on Out() any more.
+func (ss *StreamSource[T]) finish() {
+	ss.finishOne.Do(func() {
+		close(ss.out)
+		close(ss.done)
+		if err := ss.pool.ReleaseTimeout(2 * time.Second); err != nil {
+			ss.logger.Ctx(ss.ctx).Warn("stream source pool release", zap.Error(err), zap.String("stream_source", ss.name))
+		}
+	})
 }
 
 var _ flow.Source = (*StreamSource[flow.MessageData])(nil)

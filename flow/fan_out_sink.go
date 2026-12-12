@@ -2,8 +2,10 @@ package flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/panjf2000/ants/v2"
@@ -21,6 +23,7 @@ type FanOutSink[T Message] struct {
 	closing   chan struct{} // always non-nil
 	done      chan struct{} // closed when process() exits
 	closeOnce sync.Once
+	started   atomic.Bool
 
 	wg sync.WaitGroup
 
@@ -103,6 +106,9 @@ func (fos *FanOutSink[T]) Run() error {
 }
 
 func (fos *FanOutSink[T]) RunCtx(ctx context.Context) error {
+	if !fos.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("fanout sink %q already started", fos.name)
+	}
 	go fos.process(ctx)
 	return nil
 }
@@ -118,15 +124,24 @@ func (fos *FanOutSink[T]) AwaitCompletion(timeout time.Duration) error {
 	}
 }
 
+// Close stops intake, then waits (until ctx is done) for the processing loop and in-flight
+// work, and releases this sink's own worker pool.
 func (fos *FanOutSink[T]) Close(ctx context.Context) error {
 	fos.closeOnce.Do(func() {
 		close(fos.closing)
 		fos.cancel()
-		ants.Release()
 	})
 
-	waitWG := make(chan struct{})
+	// Once the loop has exited nothing calls wg.Add, so waiting on wg is safe.
+	if fos.started.Load() {
+		select {
+		case <-fos.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 
+	waitWG := make(chan struct{})
 	go func() {
 		fos.wg.Wait()
 		close(waitWG)
@@ -136,9 +151,23 @@ func (fos *FanOutSink[T]) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-waitWG:
-		<-fos.done
-		return nil
 	}
+
+	if err := fos.consumePool.ReleaseTimeout(releaseTimeout(ctx)); err != nil && !errors.Is(err, ants.ErrPoolClosed) {
+		return fmt.Errorf("fanout sink %q: release pool: %w", fos.name, err)
+	}
+	return nil
+}
+
+// releaseTimeout bounds a pool release by ctx's deadline, defaulting to 2s.
+func releaseTimeout(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		if d := time.Until(deadline); d > 0 {
+			return d
+		}
+		return time.Millisecond
+	}
+	return 2 * time.Second
 }
 
 func (fos *FanOutSink[T]) Complete() error {

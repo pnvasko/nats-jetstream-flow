@@ -72,37 +72,46 @@ func (g *RunGroup) Add(name string, execute func() error, interrupt func(error))
 	return nil
 }
 
+// Run starts every actor and blocks until the first one returns (or baseCtx is done, or a
+// system signal arrives when enabled). It then calls every actor's interrupt and waits, up
+// to stopTimeout, for every execute to return. Only one Run may be active at a time.
 func (g *RunGroup) Run(baseCtx context.Context) error {
 	g.mu.Lock()
+	if g.started {
+		g.mu.Unlock()
+		return fmt.Errorf("RunGroup is already running")
+	}
 	g.started = true
-	g.ctx, g.cancel = context.WithCancel(baseCtx)
+	ctx, cancel := context.WithCancel(baseCtx)
+	g.ctx, g.cancel = ctx, cancel
+	actors := append([]actor(nil), g.actors...)
 	g.mu.Unlock()
 
-	ctx := g.ctx
-
-	if g.systemInterrupt {
-		if err := g.interrupt(); err != nil {
-			return err
-		}
-	}
-	var err error
-	var closeOnceDone sync.Once
-
-	executeErrors := make(chan error, len(g.actors))
-	executeComplete := make(chan struct{}, len(g.actors))
-
 	defer func() {
-		closeOnceDone.Do(func() {
-			g.started = false
-		})
+		// Cancelling stops the signal goroutine; reset under the lock so Add/Run see it.
+		cancel()
+		g.mu.Lock()
+		g.started = false
+		g.mu.Unlock()
 	}()
 
-	if len(g.actors) == 0 {
+	if g.systemInterrupt {
+		g.watchSignals(ctx, cancel)
+	}
+
+	if len(actors) == 0 {
 		return nil
 	}
 
-	for _, a := range g.actors {
+	var err error
+	executeErrors := make(chan error, len(actors))
+	executeComplete := make(chan struct{}, len(actors))
+	var executeWG sync.WaitGroup
+
+	for _, a := range actors {
+		executeWG.Add(1)
 		go func(a actor) {
+			defer executeWG.Done()
 			if err := a.execute(); err != nil && !errors.Is(err, context.Canceled) {
 				executeErrors <- err
 			} else {
@@ -116,62 +125,44 @@ func (g *RunGroup) Run(baseCtx context.Context) error {
 	case err = <-executeErrors:
 	case <-executeComplete:
 	case <-ctx.Done():
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			err = ctx.Err()
+		if baseErr := baseCtx.Err(); baseErr != nil {
+			err = baseErr
 		}
-	case <-baseCtx.Done():
-		err = baseCtx.Err()
+		// Otherwise ctx was cancelled by a system signal: a normal shutdown.
 	}
+	cancel()
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), g.stopTimeout)
 	defer stopCancel()
-	var wg sync.WaitGroup
-	interruptDone := make(chan struct{})
-	for _, a := range g.actors {
-		wg.Add(1)
-		go func(a actor) {
-			defer wg.Done()
-			a.interrupt(err)
-		}(a)
+
+	for _, a := range actors {
+		go a.interrupt(err)
 	}
 
+	// Join the actors themselves, not just their interrupt callbacks.
+	executeDone := make(chan struct{})
 	go func() {
-		wg.Wait()
-		close(interruptDone)
+		executeWG.Wait()
+		close(executeDone)
 	}()
 	select {
-	case <-interruptDone:
+	case <-executeDone:
 		return err
 	case <-stopCtx.Done():
-		return stopCtx.Err()
+		return errors.Join(err, fmt.Errorf("actors did not stop within %s: %w", g.stopTimeout, stopCtx.Err()))
 	}
 }
 
-func (g *RunGroup) interrupt() error {
-	if !g.started || g.cancel == nil {
-		return fmt.Errorf("cannot interrupt RunGroup before Run has started")
-	}
-
+// watchSignals cancels the run on SIGINT/SIGQUIT/SIGTERM and stops listening when ctx is done.
+func (g *RunGroup) watchSignals(ctx context.Context, cancel context.CancelFunc) {
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, os.Interrupt, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM)
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				fmt.Fprintf(os.Stderr, "panic in signal handler: %v\n", r)
-			}
-		}()
-
-		defer g.cancel()
-		term := make(chan os.Signal, 32)
-		signal.Notify(term, os.Interrupt, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM)
-		defer func() {
-			signal.Stop(term)
-			close(term)
-		}()
+		defer signal.Stop(term)
 		select {
 		case <-term:
-		case <-g.ctx.Done():
+			cancel()
+		case <-ctx.Done():
 		}
-		return
 	}()
-
-	return nil
 }

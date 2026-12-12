@@ -141,11 +141,15 @@ func TestStreamSinkProducerCloseReturns(t *testing.T) {
 				require.Error(t, sink.Run(), "a second Run must be rejected")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			// Close also releases the sink's ants pools, which can take a couple of seconds.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			start := time.Now()
 			require.NoError(t, sink.Close(ctx), "Close on an idle sink must return without hitting its deadline")
-			require.Less(t, time.Since(start), time.Second)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.NoError(t, sink.Close(ctx), "Close must be idempotent")
+			require.True(t, sink.consumePool.IsClosed() && sink.completePool.IsClosed(), "Close must release the sink's own pools")
+			requireDefaultAntsPoolUsable(t)
 		})
 	}
 }

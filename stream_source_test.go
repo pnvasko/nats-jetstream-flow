@@ -31,7 +31,7 @@ func TestStreamSourceWithRealNATS(t *testing.T) {
 		consumerName := "test_consumer_01"
 		subjects := []string{"test.subject"}
 		totalMessages := 5
-		cleanupTtl := 101 * time.Second
+		cleanupTtl := 5 * time.Minute
 
 		var opts []StreamSourceConfigOption
 
