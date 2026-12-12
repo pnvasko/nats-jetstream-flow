@@ -8,7 +8,7 @@ Go library: stream pipelines and coordination primitives on NATS JetStream.
 |---|---|
 | `.` | JetStream connect, `StreamSource`, `StreamSinkProducer`, stream/consumer config |
 | `flow/` | In-process stages: map, split, fan-out, merge, sinks |
-| `coordination/` | KV `ObjectStore`, `Mutex`, `WaitGroup`, `Limiter` |
+| `coordination/` | KV `ObjectStore`, `Mutex`, `Semaphore`, `WaitGroup`, `Limiter` |
 | `common/` | Logger, OpenTelemetry, `RunGroup` |
 | `proto/` | Generated protobuf wire types |
 | `examples/` | Runnable demos |

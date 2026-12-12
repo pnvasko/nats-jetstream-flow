@@ -16,4 +16,14 @@ const (
 
 	defaultWaitGroupBucketPrefix = "wait_group"
 	defaultWaitGroupScope        = "default"
+
+	defaultSemaphoreBucketPrefix = "semaphore"
+	defaultSemaphoreScope        = "default"
+	defaultSemaphoreRetryWait    = 50 * time.Millisecond
+	maxRetrySemaphoreAttempts    = 10
+	// A semaphore lease is renewed every third of its TTL.
+	defaultSemaphoreLeaseTTL = 15 * time.Second
+	minSemaphoreLeaseTTL     = 300 * time.Millisecond
+	// semaphoreCleanupTimeout bounds giving up a place in the queue after Acquire ends.
+	semaphoreCleanupTimeout = 5 * time.Second
 )
