@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/pnvasko/nats-jetstream-flow/common"
 	"github.com/rs/xid"
+	"github.com/uptrace/opentelemetry-go-extra/otelzap"
 	"go.uber.org/zap"
 )
 
@@ -254,51 +255,9 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				return fmt.Errorf("nats kv create failed: %w", err)
 			}
 
-			l.Debugf("Lock key '%s' exists, starting watch (instance %s)", m.key, m.idString)
-			watcher, watchErr := m.kv.Watch(ctx, m.key)
-			if watchErr != nil {
-				l.Errorf("Failed to create watcher for key '%s' (instance %s): %v", m.key, m.idString, watchErr)
-
-				// Check context error before returning the watch error
-				if ctxErr := context.Cause(ctx); ctxErr != nil {
-					return ctxErr
-				}
-				return fmt.Errorf("nats kv watch failed: %w", watchErr)
-			}
-
-			stopWatcher := func() {
-				stopErr := watcher.Stop()
-				if stopErr != nil &&
-					!errors.Is(stopErr, nats.ErrTimeout) &&
-					!errors.Is(stopErr, context.Canceled) &&
-					!errors.Is(stopErr, context.DeadlineExceeded) {
-					l.Warnf("Unexpected error stopping watcher for key '%s' (instance %s): %v", m.key, m.idString, stopErr)
-				}
-			}
-			defer stopWatcher()
-
-			var keyDeleted bool
-
-			select {
-			case <-ctx.Done():
-				cause := context.Cause(ctx)
-				l.Warnf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
-				return cause
-			case update, ok := <-watcher.Updates():
-				stopWatcher()
-				if !ok {
-					l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
-					keyDeleted = true
-				} else if update == nil {
-					l.Debugf("Watcher sentinel or no immediate delete observed for key '%s' (instance %s); applying backoff", m.key, m.idString)
-					keyDeleted = false
-				} else if update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge {
-					l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
-					keyDeleted = true
-				} else {
-					l.Debugf("Watched key '%s' updated (Op: %s), retrying after backoff (instance %s)", m.key, update.Operation().String(), m.idString)
-					keyDeleted = false
-				}
+			keyDeleted, err := m.waitForRelease(ctx, l)
+			if err != nil {
+				return err
 			}
 
 			if keyDeleted {
@@ -315,6 +274,54 @@ func (m *Mutex) Lock(ctx context.Context) error {
 				l.Debugf("Retrying lock acquisition for key '%s' after %v (attempt %d/%d, instance %s)",
 					m.key, nextTry, retryCount, m.maxRetries, m.idString)
 			}
+		}
+	}
+}
+
+// waitForRelease watches the lock key after a failed Create and reports whether the key was
+// deleted or purged (try again at once) or still held (back off). It runs once per Lock
+// attempt and stops its watcher before returning, so contended Lock calls do not pile up
+// deferred stops or live watchers across attempts.
+func (m *Mutex) waitForRelease(ctx context.Context, l otelzap.SugaredLoggerWithCtx) (keyDeleted bool, err error) {
+	l.Debugf("Lock key '%s' exists, starting watch (instance %s)", m.key, m.idString)
+	watcher, watchErr := m.kv.Watch(ctx, m.key)
+	if watchErr != nil {
+		l.Errorf("Failed to create watcher for key '%s' (instance %s): %v", m.key, m.idString, watchErr)
+		// Check context error before returning the watch error
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, fmt.Errorf("nats kv watch failed: %w", watchErr)
+	}
+	defer func() {
+		stopErr := watcher.Stop()
+		if stopErr != nil &&
+			!errors.Is(stopErr, nats.ErrTimeout) &&
+			!errors.Is(stopErr, context.Canceled) &&
+			!errors.Is(stopErr, context.DeadlineExceeded) {
+			l.Warnf("Unexpected error stopping watcher for key '%s' (instance %s): %v", m.key, m.idString, stopErr)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		cause := context.Cause(ctx)
+		l.Warnf("Lock attempt cancelled or timed out while watching key '%s' (instance %s): %v", m.key, m.idString, cause)
+		return false, cause
+	case update, ok := <-watcher.Updates():
+		switch {
+		case !ok:
+			l.Warnf("Watcher channel closed unexpectedly for key '%s' (instance %s)", m.key, m.idString)
+			return true, nil
+		case update == nil:
+			l.Debugf("Watcher sentinel or no immediate delete observed for key '%s' (instance %s); applying backoff", m.key, m.idString)
+			return false, nil
+		case update.Operation() == jetstream.KeyValueDelete || update.Operation() == jetstream.KeyValuePurge:
+			l.Debugf("Watched key '%s' deleted or purged (Op: %s), attempting lock again (instance %s)", m.key, update.Operation(), m.idString)
+			return true, nil
+		default:
+			l.Debugf("Watched key '%s' updated (Op: %s), retrying after backoff (instance %s)", m.key, update.Operation().String(), m.idString)
+			return false, nil
 		}
 	}
 }
