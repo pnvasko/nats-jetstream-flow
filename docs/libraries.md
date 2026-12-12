@@ -8,7 +8,7 @@ Built from the frontmatter of each module `README.md`. To change an entry, edit 
 |---|---|---|---|---|
 | [nats-jetstream-flow](#nats-jetstream-flow) | `github.com/pnvasko/nats-jetstream-flow` | library | stable | Go toolkit for stream-processing pipelines and coordination primitives on NATS JetStream. |
 | [common](#common) | `github.com/pnvasko/nats-jetstream-flow/common` | package | stable | Shared logger, OpenTelemetry setup, process run group and a panic-free wait group. |
-| [coordination](#coordination) | `github.com/pnvasko/nats-jetstream-flow/coordination` | package | stable | Distributed state store, mutex, wait group and rate limiter built on JetStream Key-Value. |
+| [coordination](#coordination) | `github.com/pnvasko/nats-jetstream-flow/coordination` | package | stable | Distributed state store, mutex, semaphore, wait group and rate limiter on JetStream Key-Value. |
 | [flow](#flow) | `github.com/pnvasko/nats-jetstream-flow/flow` | package | stable | Composable in-process stream stages (map, split, fan-out, merge, sinks) connected by channels. |
 | [proto](#proto) | `github.com/pnvasko/nats-jetstream-flow/proto/v1` | schema | stable | Protobuf wire types (stream message envelope, metrics, search) with vtprotobuf fast marshalling. |
 
@@ -19,12 +19,14 @@ Built from the frontmatter of each module `README.md`. To change an entry, edit 
 | `ack-nack-handling` | [nats-jetstream-flow](#nats-jetstream-flow) |
 | `backpressure` | [flow](#flow) |
 | `distributed-locking` | [coordination](#coordination) |
+| `distributed-semaphore` | [coordination](#coordination) |
 | `distributed-state` | [coordination](#coordination) |
 | `distributed-tracing` | [common](#common) |
 | `distributed-wait-group` | [coordination](#coordination) |
 | `env-configuration` | [common](#common) |
 | `exclusive-job-execution` | [coordination](#coordination) |
 | `fan-out` | [flow](#flow) |
+| `fifo-queue` | [coordination](#coordination) |
 | `graceful-shutdown` | [common](#common) |
 | `jetstream-connection` | [nats-jetstream-flow](#nats-jetstream-flow) |
 | `kv-watch` | [coordination](#coordination) |
@@ -75,15 +77,15 @@ Shared logger, OpenTelemetry setup, process run group and a panic-free wait grou
 
 ## coordination
 
-Distributed state store, mutex, wait group and rate limiter built on JetStream Key-Value.
+Distributed state store, mutex, semaphore, wait group and rate limiter on JetStream Key-Value.
 
 - **Import:** `github.com/pnvasko/nats-jetstream-flow/coordination`
 - **Type:** package · **Stability:** stable · **Language:** go
-- **Capabilities:** `distributed-state`, `optimistic-concurrency`, `distributed-locking`, `exclusive-job-execution`, `lease-management`, `distributed-wait-group`, `rate-limiting`, `kv-watch`
-- **Exports:** `Object`, `ObjectStore`, `NewObjectStore`, `LabelParams`, `Mutex`, `NewMutex`, `WaitGroup`, `NewWaitGroup`, `Limiter`, `NewLimiter`, `Limit`, `PerSecond`, `LimitResult`, `StoreOption`, `WithScope`, `WithBucketName`, `WithBucketPrefix`, `WithCleanupTTL`, `WithRetryWait`, `WithMaxRetryAttempts`, `ErrLockAlreadyHeldByOther`, `ErrLockLost`, `ErrMaxRetriesExceeded`
+- **Capabilities:** `distributed-state`, `optimistic-concurrency`, `distributed-locking`, `exclusive-job-execution`, `lease-management`, `distributed-wait-group`, `rate-limiting`, `distributed-semaphore`, `fifo-queue`, `kv-watch`
+- **Exports:** `Object`, `ObjectStore`, `NewObjectStore`, `LabelParams`, `Mutex`, `NewMutex`, `WaitGroup`, `NewWaitGroup`, `Limiter`, `NewLimiter`, `Limit`, `PerSecond`, `LimitResult`, `Semaphore`, `NewSemaphore`, `Permit`, `SemaphoreStatus`, `WithLeaseTTL`, `StoreOption`, `WithScope`, `WithBucketName`, `WithBucketPrefix`, `WithCleanupTTL`, `WithRetryWait`, `WithMaxRetryAttempts`, `ErrLockAlreadyHeldByOther`, `ErrLockLost`, `ErrMaxRetriesExceeded`, `ErrNoPermitAvailable`, `ErrPermitLost`, `ErrCapacityMismatch`
 - **Uses:** `common`, `proto`
 - **Dependencies:** `nats-jetstream`
-- **Keywords:** `mutex`, `lock`, `gcra`, `read-modify-write`, `compare-and-set`, `barrier`
+- **Keywords:** `mutex`, `lock`, `gcra`, `read-modify-write`, `compare-and-set`, `barrier`, `concurrency-limit`
 - **Docs:** [README](../coordination/README.md) · [AGENTS](../coordination/AGENTS.md)
 
 ## flow
