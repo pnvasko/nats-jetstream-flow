@@ -133,8 +133,8 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 		}
 	}
 
-	if cfg.ConsumerConfig.AckWait() <= cfg.processAckWait {
-		return nil, fmt.Errorf("Ack wait time must be greater than process Ack wait time")
+	if ackDeadline := effectiveAckDeadline(cfg.ConsumerConfig); ackDeadline <= cfg.processAckWait {
+		return nil, fmt.Errorf("ack deadline %s (AckWait, or the shortest BackOff entry when BackOff is set) must be greater than process ack wait %s", ackDeadline, cfg.processAckWait)
 	}
 
 	if cfg.StreamConfig.CleanupTTL() != 0 && cfg.StreamConfig.CleanupTTL() <= time.Duration(100)*time.Millisecond {
@@ -142,6 +142,21 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 	}
 
 	return cfg, nil
+}
+
+// effectiveAckDeadline is the shortest time the server waits for an ack before redelivering.
+// With BackOff set, the server uses BackOff[n-1] as the deadline of delivery n (the last entry
+// from then on) instead of AckWait, so the shortest entry is the one that matters.
+func effectiveAckDeadline(cfg *ConsumerConfig) time.Duration {
+	backOff := cfg.BackOff()
+	if len(backOff) == 0 {
+		return cfg.AckWait()
+	}
+	shortest := backOff[0]
+	for _, d := range backOff[1:] {
+		shortest = min(shortest, d)
+	}
+	return shortest
 }
 
 type StreamSource[T flow.MessageData] struct {
@@ -232,6 +247,11 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			ss.logger.Ctx(job.ctx).Error("failed to set message in progress", zap.Error(err), zap.String("stream_source", ss.name))
 			return
 		}
+		// InProgress restarted the broker's ack deadline once. processAckWait is the budget
+		// for everything from here on, including waiting for downstream to take the message,
+		// so the message is settled before the broker redelivers it.
+		timeout := time.NewTimer(ss.config.processAckWait)
+		defer timeout.Stop()
 
 		msg, err := LoadNatsMessage[T](job.jsMsg)
 		if err != nil {
@@ -307,10 +327,16 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			return // Exit worker goroutine
 		case ss.out <- msg:
 			ss.logger.Ctx(msgSpanCtx).Debug("message send to output channel", zap.String("stream_source", ss.name))
+		case <-timeout.C:
+			// Downstream did not take the message within processAckWait: give it back
+			// rather than hold it past the broker's ack deadline.
+			ss.logger.Ctx(msgSpanCtx).Warn("message not taken by downstream within process ack wait; nacking", zap.String("stream_source", ss.name))
+			attrs = append(attrs, attribute.String("stream_source.message.result", "enqueue_timeout"))
+			if err := job.jsMsg.Nak(); err != nil {
+				ss.logger.Ctx(msgSpanCtx).Error("cannot send JetStream Nak after enqueue timeout", zap.Error(err), zap.String("stream_source", ss.name))
+			}
+			return
 		}
-
-		timeout := time.NewTimer(ss.config.processAckWait)
-		defer timeout.Stop()
 
 		select {
 		case <-msgSpanCtx.Done():
