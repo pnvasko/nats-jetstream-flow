@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -329,6 +330,16 @@ func (ss *StreamSinkProducer[T]) settle(msg flow.Message, err error) {
 	}
 }
 
+// rejectMistyped nacks an input that holds a message of a type this sink does not handle,
+// so it is settled instead of being left to time out; the sink keeps processing.
+func (ss *StreamSinkProducer[T]) rejectMistyped(ctx context.Context, input flow.Message, got any) {
+	ss.logger.Ctx(ctx).Error("stream sink received a message of the wrong type; nacking input",
+		zap.String("sink", ss.name), zap.Stringer("want", reflect.TypeOf((*T)(nil)).Elem()), zap.String("got", fmt.Sprintf("%T", got)))
+	if input != nil && !input.Nack() {
+		ss.logger.Ctx(ctx).Error("failed to Nack message: it was already acked", zap.String("sink", ss.name))
+	}
+}
+
 // ignorePoolClosed treats releasing an already-released pool as success, so Close is idempotent.
 func ignorePoolClosed(err error) error {
 	if errors.Is(err, ants.ErrPoolClosed) {
@@ -366,8 +377,9 @@ LOOP:
 				msgs.Messages = append(msgs.Messages, message)
 				mm, ok := msgs.Messages[0].(T)
 				if !ok {
-					ss.logger.Ctx(ctx).Warn("stream sink build message")
-					break LOOP
+					// This input can never be processed here; reject it and keep serving the rest.
+					ss.rejectMistyped(ctx, message, message)
+					continue LOOP
 				}
 				// The handler's context also ends when the sink stops or the RunCtx context
 				// ends; Await then returns, and the input is nacked for redelivery.
@@ -406,14 +418,18 @@ LOOP:
 						release()
 					}
 				}
+				// Check every part before starting any handler, so a mistyped part rejects the
+				// whole input without leaving earlier parts running.
+				parts := make([]T, 0, len(message.Messages))
 				for _, m := range message.Messages {
 					mm, ok := m.(T)
 					if !ok {
-						ss.logger.Ctx(ctx).Warn("stream sink build message")
-						releaseAll()
-						break LOOP
+						ss.rejectMistyped(ctx, message.OriginalMessage, m)
+						continue LOOP
 					}
-
+					parts = append(parts, mm)
+				}
+				for _, mm := range parts {
 					// See the single-message path: stopping the sink cancels the handler.
 					jobCtx, release := flow.LinkContext(mm.Context(), ctx, ss.ctx)
 					releases = append(releases, release)
