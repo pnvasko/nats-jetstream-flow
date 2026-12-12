@@ -314,15 +314,18 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 		return fmt.Errorf("failed to resolve label: %w", err)
 	}
 	var watcher jetstream.KeyWatcher
+	stopWatcher := func(w jetstream.KeyWatcher) {
+		if err := w.Stop(); err != nil && !isBenignWatcherStopError(err) {
+			logCtx := m.Context()
+			if logCtx == nil || logCtx.Err() != nil {
+				logCtx = context.Background()
+			}
+			m.logger.Ctx(logCtx).Sugar().Errorf("failed to stop watcher [%s]: %v", label, err)
+		}
+	}
 	defer func() {
 		if watcher != nil {
-			if err := watcher.Stop(); err != nil && isJSConsumerNotFound(err) {
-				logCtx := m.Context()
-				if logCtx == nil || logCtx.Err() != nil {
-					logCtx = context.Background()
-				}
-				m.logger.Ctx(logCtx).Sugar().Errorf("failed to stop watcher [%s]: %v", label, err)
-			}
+			stopWatcher(watcher)
 		}
 	}()
 
@@ -352,10 +355,13 @@ func (m *ObjectStore[T, R]) Watch(ctx context.Context, params *LabelParams, fn f
 		case entry, ok := <-watcher.Updates():
 			if !ok {
 				m.logger.Ctx(ctx).Sugar().Warnf("watcher [%s] updates channel closed unexpectedly.", label)
+				// Release the dead watcher before replacing it; the deferred stop only
+				// covers the current one.
+				stopWatcher(watcher)
+				watcher = nil
 				if err := m.sleepWithContext(ctx); err != nil {
 					return err
 				}
-				watcher = nil
 				continue
 			}
 			if entry != nil {
