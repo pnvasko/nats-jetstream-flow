@@ -138,6 +138,12 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 		}
 	}
 
+	// Workers ack and nack messages independently and out of order; under AckAll an ack
+	// of a later message would also ack every earlier one still in flight or nacked.
+	if cfg.ConsumerConfig.AckPolicy() == jetstream.AckAllPolicy {
+		return nil, fmt.Errorf("ack policy %s is not supported: stream source acks messages individually and out of order; use AckExplicitPolicy", jetstream.AckAllPolicy)
+	}
+
 	if ackDeadline := effectiveAckDeadline(cfg.ConsumerConfig); ackDeadline <= cfg.processAckWait {
 		return nil, fmt.Errorf("ack deadline %s (AckWait, or the shortest BackOff entry when BackOff is set) must be greater than process ack wait %s", ackDeadline, cfg.processAckWait)
 	}
@@ -376,8 +382,10 @@ func NewStreamSource[T flow.MessageData](ctx context.Context,
 			var nakDelay time.Duration = 0 // Default to Nak immediately (delay 0)
 			var retryNum uint64 = 0
 
-			if msg.GetNackDelay() > 0 {
-				nakDelay = msg.GetNackDelay()
+			// A delay set on the message wins over the configured policy: a positive delay,
+			// or TermSignal to terminate it. Zero means "not set".
+			if d := msg.GetNackDelay(); d > 0 || d == TermSignal {
+				nakDelay = d
 				attrs = append(attrs, attribute.String("stream_source.message.msg_delay", nakDelay.String()))
 				attrs = append(attrs, attribute.Int64("stream_source.message.retryNum", int64(retryNum)))
 			} else if ss.config.nakDelay != nil {

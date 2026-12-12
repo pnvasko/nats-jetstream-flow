@@ -347,6 +347,9 @@ func (m *Message) SetContext(ctx context.Context) {
 	m.ctx = ctx
 }
 
+// SetNackDelay sets how long JetStream waits before redelivering this message after Nack,
+// overriding the source's configured nak delay. Pass TermSignal to terminate the message
+// instead of redelivering it. Zero (the default) means "use the configured delay".
 func (m *Message) SetNackDelay(t time.Duration) {
 	m.nackDelay = t
 }
