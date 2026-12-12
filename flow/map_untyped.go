@@ -2,11 +2,13 @@ package flow
 
 import (
 	"context"
+	"fmt"
 	"github.com/panjf2000/ants/v2"
 	"github.com/pnvasko/nats-jetstream-flow/common"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +38,9 @@ func WithMapUnTypedAwaitCompletion(td time.Duration) MapUnTypedOption {
 type MapUnTyped struct {
 	ctx context.Context
 	wg  sync.WaitGroup
+	// started guards against a second processing loop: each loop closes out and releases
+	// the pool when it ends, so two would double-close out.
+	started atomic.Bool
 
 	in  chan any
 	out chan any
@@ -121,7 +126,11 @@ func (m *MapUnTyped) Run() error {
 	return m.RunCtx(m.ctx)
 }
 
+// RunCtx starts the processing loop. It may be called once; later calls return an error.
 func (m *MapUnTyped) RunCtx(ctx context.Context) error {
+	if !m.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("untyped map is already running")
+	}
 	go m.process(ctx)
 	return nil
 }

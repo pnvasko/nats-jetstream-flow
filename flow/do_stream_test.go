@@ -102,3 +102,27 @@ func TestMapUnTypedViaPropagatesEOF(t *testing.T) {
 type sinkWithoutWait struct{ *ChanSink }
 
 func (s sinkWithoutWait) AwaitCompletion(time.Duration) error { return nil }
+
+// ASTRA-6: a second Run must be rejected instead of starting a second loop that would
+// double-close the output channel.
+func TestMapRejectsSecondRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	tracer := trace.NewNoopTracerProvider().Tracer("test.map.run")
+
+	typed, err := NewMap(ctx, func(s string) (string, error) { return s, nil }, 1, tracer, testLogger(t))
+	require.NoError(t, err)
+	untyped, err := NewMapUnTyped(ctx, func(v any) (any, error) { return v, nil }, 1, tracer, testLogger(t))
+	require.NoError(t, err)
+
+	require.NoError(t, typed.Run())
+	require.Error(t, typed.Run(), "a second Run must be rejected")
+	require.Error(t, typed.RunCtx(ctx), "a second RunCtx must be rejected")
+	require.NoError(t, untyped.Run())
+	require.Error(t, untyped.Run(), "a second Run must be rejected")
+
+	// Stopping must close each output exactly once (a second loop would panic here).
+	cancel()
+	drain(t, typed.Out())
+	drain(t, untyped.Out())
+	time.Sleep(100 * time.Millisecond) // give any second loop time to reach its close
+}
