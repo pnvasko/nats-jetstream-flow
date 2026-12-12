@@ -70,11 +70,20 @@ func NewLibLogger(cfg OtlpConfig) (*LibLogger, error) {
 	logger := &LibLogger{
 		Logger: otelzap.New(zapLogger, options...),
 	}
-	zap.ReplaceGlobals(logger.ZapLogger())
-	otelzap.ReplaceGlobals(logger.OtelZapLogger())
-
-	zaprLogger := zapr.NewLogger(logger.ZapLogger())
-	taskq.SetLogger(zaprLogger)
-
 	return logger, nil
+}
+
+// ReplaceGlobals installs this logger as the process-wide zap and otelzap logger and as
+// taskq's logger, and returns a function that restores the previous zap and otelzap
+// loggers. NewLibLogger does not do this itself: a library constructor should not change
+// logging for the rest of the process. Call it once, from main, if the application wants
+// zap.L(), otelzap.L() and taskq to log through this logger.
+func (log *LibLogger) ReplaceGlobals() (restore func()) {
+	restoreZap := zap.ReplaceGlobals(log.ZapLogger())
+	restoreOtelZap := otelzap.ReplaceGlobals(log.OtelZapLogger())
+	taskq.SetLogger(zapr.NewLogger(log.ZapLogger()))
+	return func() {
+		restoreOtelZap()
+		restoreZap()
+	}
 }
