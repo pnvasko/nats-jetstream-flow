@@ -1,0 +1,128 @@
+---
+name: coordination
+import: github.com/pnvasko/nats-jetstream-flow/coordination
+type: package
+language: go
+stability: stable
+description: Distributed state store, mutex, wait group and rate limiter built on JetStream Key-Value.
+capabilities:
+  - distributed-state
+  - optimistic-concurrency
+  - distributed-locking
+  - exclusive-job-execution
+  - lease-management
+  - distributed-wait-group
+  - rate-limiting
+  - kv-watch
+exports:
+  - Object
+  - ObjectStore
+  - NewObjectStore
+  - LabelParams
+  - Mutex
+  - NewMutex
+  - WaitGroup
+  - NewWaitGroup
+  - Limiter
+  - NewLimiter
+  - Limit
+  - PerSecond
+  - LimitResult
+  - StoreOption
+  - WithScope
+  - WithBucketName
+  - WithBucketPrefix
+  - WithCleanupTTL
+  - WithRetryWait
+  - WithMaxRetryAttempts
+  - ErrLockAlreadyHeldByOther
+  - ErrLockLost
+  - ErrMaxRetriesExceeded
+uses:
+  - common
+  - proto
+dependencies:
+  - nats-jetstream
+keywords:
+  - mutex
+  - lock
+  - gcra
+  - read-modify-write
+  - compare-and-set
+  - barrier
+agents: AGENTS.md
+---
+
+# coordination
+
+Primitives for many instances of a service that share one JetStream server. All state lives in JetStream KV buckets, and every write is a compare-and-set on the key's revision, so instances never overwrite each other.
+
+| Type | What it gives you | Default bucket |
+|---|---|---|
+| `ObjectStore[T, R]` | Typed objects in KV, updated by read-modify-write with retries | `store_object` |
+| `Mutex` | An exclusive lock on one KV key, renewed while held | bucket you pass in |
+| `WaitGroup` | `Add` / `Done` / `Wait` across instances, per group ID | `wait_group_default` |
+| `Limiter` | Rate limits per key (GCRA), shared by every instance | `limiter_default` |
+
+Bucket names are `<prefix>_<scope>`. Set them with `WithScope`, `WithBucketPrefix` or `WithBucketName`. A constructor creates its bucket, or opens it if it already exists; an existing bucket keeps its own configuration.
+
+## ObjectStore
+
+Stores any type implementing `Object`:
+
+```go
+type Object interface {
+	Label(params any) (string, error) // LabelParams.Params → KV key
+	SpanName() string
+	Empty() ([]byte, error)           // initial value for a new key
+	MarshalVT() ([]byte, error)
+	UnmarshalVT([]byte) error
+	Update(any) error                 // applies an R to the object
+}
+```
+
+`Update(ctx, params, r)` reads the key, applies `r`, and writes it back if the revision is unchanged. On a conflict it re-reads and retries (`WithRetryWait`, `WithMaxRetryAttempts`). Calls for the same key within one process are serialised locally first. `Read`, `Reset`, `Delete` and `Watch(ctx, params, fn)` complete the API. `examples/models` has a full `Object`.
+
+## Mutex
+
+```go
+kv, _ := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "locks", TTL: 30 * time.Second})
+m, err := coordination.NewMutex(kv, "job-42", 10*time.Second, 5, 0, logger)
+if err := m.Lock(ctx); err != nil { … }   // waits while another instance holds it
+defer m.Unlock(ctx)
+```
+
+- The bucket must have a TTL (`ErrKvBucketNoTTL` otherwise): it is the lease, and it frees the lock if the holder crashes.
+- `Lock` waits until the lock is free, and wakes as soon as the holder releases it. Only `ctx` bounds the wait. `maxRetries` counts lost races for a released lock (`ErrMaxRetriesExceeded`). While held, the lease is renewed every `renewalInterval`.
+- `TryLock(ctx, 0)` returns `ErrLockAlreadyHeldByOther` at once if the lock is taken. `TryLock(ctx, ttl)` takes a fixed, unrenewed lease of `ttl`. That needs a bucket with `LimitMarkerTTL` (NATS 2.11+).
+- If renewal fails, the instance stops treating the lock as held. Check `IsAcquired()` before work that must stay exclusive.
+
+## WaitGroup
+
+```go
+wg, err := coordination.NewWaitGroup(ctx, js, tracer, logger, coordination.WithScope[*coordination.WaitGroup]("batch"))
+wg.Add(ctx, "run-7", 3)   // producer
+wg.Done(ctx, "run-7")     // each worker
+wg.Wait(ctx, "run-7")     // returns when the counter reaches zero
+```
+
+`Close(ctx, group)` deletes one group's state. `Shutdown()` releases this instance only. `Delete(ctx)` removes the whole bucket.
+
+## Limiter
+
+```go
+lim, err := coordination.NewLimiter(ctx, js, tracer, logger)
+res, err := lim.Allow(ctx, "user:42", coordination.PerSecond(10))
+if err == nil && !res.Allowed {
+	time.Sleep(res.RetryAfter)
+}
+```
+
+- A denied request is not an error: check `res.Allowed`. Denied requests write nothing.
+- Use `NewLimit(rate, period, burst)` for a burst size different from the rate.
+- Keys expire after `WithCleanupTTL` (default 24h) without requests. A limit whose burst window exceeds that TTL is rejected.
+- Each instance uses its own clock, so clock skew between instances loosens or tightens the limit by about the skew.
+
+## Requirements
+
+A NATS server with JetStream. Tests expect it at `nats://localhost:4222`.

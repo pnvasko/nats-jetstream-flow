@@ -1,0 +1,22 @@
+name: docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test the docs tool
+        run: go test ./tools/docs/
+      - name: Validate module READMEs and the catalog
+        run: go run ./tools/docs check

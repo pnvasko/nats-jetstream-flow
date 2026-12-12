@@ -1,84 +1,163 @@
+---
+name: nats-jetstream-flow
+import: github.com/pnvasko/nats-jetstream-flow
+type: library
+language: go
+stability: stable
+description: Go toolkit for stream-processing pipelines and coordination primitives on NATS JetStream.
+capabilities:
+  - jetstream-connection
+  - stream-consumption
+  - stream-publishing
+  - ack-nack-handling
+  - redelivery-backoff
+  - stream-provisioning
+exports:
+  - Connect
+  - ConnectionConfig
+  - StreamSource
+  - NewStreamSource
+  - StreamSinkProducer
+  - NewStreamSinkProducer
+  - StreamConfig
+  - ConsumerConfig
+  - Message
+  - Delay
+  - MaxRetryDelay
+  - TermSignal
+  - CreateOrUpdateStream
+  - CreateOrUpdateConsumer
+uses:
+  - common
+  - flow
+  - proto
+dependencies:
+  - nats-jetstream
+keywords:
+  - nats
+  - jetstream
+  - pull-consumer
+  - producer
+  - pipeline
+agents: AGENTS.md
+---
+
 # nats-jetstream-flow
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/pnvasko/nats-jetstream-flow.svg)](https://pkg.go.dev/github.com/pnvasko/nats-jetstream-flow)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-A Go toolkit for building reliable distributed workflows, state management, and coordination primitives leveraging **NATS JetStream** Key-Value and Messaging capabilities.
+A Go toolkit for building reliable distributed workflows, state management, and coordination primitives on **NATS JetStream** messaging and Key-Value.
 
 ## What is it?
 
-`nats-jetstream-flow` provides opinionated building blocks to simplify the development of distributed applications that rely on NATS JetStream for communication and persistent state. It abstracts common patterns like:
+`nats-jetstream-flow` provides opinionated building blocks for distributed Go applications that use NATS JetStream for communication and persistent state:
 
--   **Distributed Shared State:** Managing application state accessible and writable by multiple distributed instances using JetStream Key-Value.
--   **Optimistic Concurrency Control:** Handling concurrent updates to shared state using Read-Modify-Write (RMW) cycles with automatic retries (`ErrWrongLastSequence`).
--   **Workflow Orchestration:** Processing messages in a flow-like manner, coordinating state updates across distributed workers.
--   **Stream Processing:** Consuming JetStream messages, passing them through composable flow stages (map, split, fan-out, merge), and publishing results back to JetStream with explicit ack/nack handling.
--   **Coordination Primitives:** Distributed mutexes, wait groups and rate limiters built on JetStream KV.
--   **Observability:** Integrating tracing and logging for better insight into distributed operations.
+- **Stream processing:** consume JetStream messages, pass them through composable stages (map, split, fan-out, merge), and publish results back to JetStream with explicit ack/nack handling.
+- **Distributed shared state:** application state in JetStream KV, readable and writable by many instances, with optimistic concurrency (read-modify-write retried on `ErrWrongLastSequence`).
+- **Coordination primitives:** distributed mutexes, wait groups and rate limiters on JetStream KV.
+- **Observability:** OpenTelemetry tracing and structured logging wired through every component.
 
-## Inspiration
-This project's approach to building data flows and stateful processing pipelines is inspired by the concepts found in stream processing libraries, particularly [go-streams](https://github.com/reugn/go-streams). While `nats-jetstream-flow` is specifically tailored for the NATS JetStream ecosystem and focuses on integrating persistent KV state, the fundamental idea of composing operations on data flowing through a system draws from similar paradigms.
+The flow model is inspired by [go-streams](https://github.com/reugn/go-streams), tailored to JetStream and to persistent KV state.
 
-## Why use it?
+## Modules
 
-If you are building a distributed system in Go and are using NATS JetStream, this library can help you:
+| Module | Import path | Use it for |
+|---|---|---|
+| [root](#root-package) | `github.com/pnvasko/nats-jetstream-flow` | Connecting to NATS, consuming from and publishing to JetStream streams |
+| [flow](flow/README.md) | `…/flow` | Composable in-process stages: `Map`, `Split`, `FanOut`, `Merge`, sinks |
+| [coordination](coordination/README.md) | `…/coordination` | KV-backed `ObjectStore`, `Mutex`, `WaitGroup`, `Limiter` |
+| [common](common/README.md) | `…/common` | Logger, OpenTelemetry setup, `RunGroup`, `SafeWaitGroup` |
+| [proto](proto/README.md) | `…/proto/v1` | Protobuf wire types (`Message`, metrics, search) |
 
--   **Reduce Boilerplate:** Provides ready-to-use patterns for common distributed system challenges like state management and concurrency.
--   **Increase Reliability:** Built-in RMW retries and context-aware operations help handle transient failures and concurrent updates.
--   **Improve Structure:** Encourages modular design through interfaces (like `coordination.Object`, `flow.Flow`, `flow.Source` and `flow.Sink`).
--   **Simplify Observability:** Standardized logging and tracing integration across components.
+Runnable demonstrations live in [`examples/`](examples/).
 
-## Features
+## Architecture
 
--   **`coordination/ObjectStore`:** A generic, type-safe store for managing Protobuf-serializable objects in JetStream KV.
-    -   Optimistic concurrency (RMW) with retry logic.
-    -   Per-key synchronization within a single process instance to reduce internal contention.
-    -   Context-aware operations (`Update`, `Read`, `Reset`, `Watch`, `Delete`).
--   **`coordination/Mutex`:** A distributed lock on a JetStream KV key, with lease renewal (`Lock`) or a fixed lease (`TryLock`).
--   **`coordination/WaitGroup`:** A distributed wait group (`Add`, `Done`, `Wait`) keyed by group ID.
--   **`coordination/Limiter`:** A distributed rate limiter (GCRA) on JetStream KV: `Allow` / `AllowN` per key against a `Limit` such as `PerSecond(10)`, enforced across all instances sharing the bucket.
--   **Root package (`nats_jetstream_flow`):** JetStream integration for flows:
-    -   `Connect` / `ConnectionConfig`: connects to NATS (credentials file, TLS, reconnect and ping settings) and opens JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors.
-    -   `StreamSource`: a pull consumer that decodes messages into `flow.MessageData` and acks, nacks (with configurable delay, see `Delay`) or terminates them as downstream stages report back.
-    -   `StreamSinkProducer`: publishes flow messages to a JetStream stream.
-    -   `StreamConfig` / `ConsumerConfig`: functional options for stream and consumer setup.
--   **`flow` Package:** Composable stream-processing stages: `Map`, `MapUnTyped`, `PassThrough`, `FanOut`, `FanOutSlice`, `Split`, `SplitByPredicate`, `SplitByPredicateFlow`, `Merge`, `ChanSource`, `ChanSink` and `FanOutSink`.
--   **`common` Package:** Standardized setup for:
-    -   Configuration loading from environment variables.
-    -   Structured logging (e.g., using Zap, integrated with context).
-    -   Distributed tracing (using OpenTelemetry).
--   **`proto` Package:** Protobuf definitions for efficient data serialization and versioning.
--   **Examples:** Demonstrations covering metrics collection with `ObjectStore` and stream-processing pipelines (`examples/`).
+1. **Source → stages → sink.** A `StreamSource` feeds JetStream messages into a chain of `flow` stages that ends in a sink such as `StreamSinkProducer`. Each message is acked, nacked (with a delay) or terminated once processing finishes.
+2. **Shared state.** Stages read and update shared state through `coordination.ObjectStore`, which handles KV read-modify-write, retries and per-key locking.
+3. **Coordination.** `Mutex`, `WaitGroup` and `Limiter` give distributed instances exclusive sections, barriers and rate limits over the same JetStream server.
 
+`proto` defines the wire format and `common` the observability used across all layers.
 
-## Architecture Highlights
+## Root package
 
-The library's core revolves around a few key concepts:
+Package `nats_jetstream_flow` connects the `flow` model to JetStream.
 
-1.  **`Object` Interface:** Represents any application-specific data structure that needs to be stored and managed in JetStream KV. It defines methods for labeling (mapping application parameters to a unique KV key), serialization (`MarshalVT`, `UnmarshalVT`), and updating (`Update`).
-2.  **`ObjectStore[T, R]`:** The generic KV abstraction. It takes an implementation of the `Object` interface (`T`) and an input type for updates (`R`). It handles the low-level JetStream KV interactions, including RMW, retries, and per-key locking.
-3.  **Flows:** A `StreamSource` feeds JetStream messages into a chain of `flow` stages that ends in a sink such as `StreamSinkProducer`. Each message is acked or nacked once processing finishes, and stages can read and update shared state in `ObjectStore` instances along the way.
+- `Connect` / `ConnectionConfig`: connect to NATS (credentials file, TLS, reconnect and ping settings) and open JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors.
+- `StreamSource[T]`: a pull consumer that decodes each message into `T` (a `flow.MessageData`, usually a generated protobuf pointer) and acks, nacks or terminates it as downstream stages report back.
+- `StreamSinkProducer[T]`: publishes flow messages to a JetStream stream and settles the input message once publishing completes.
+- `NewStreamConfig` / `NewConsumerConfig` with `With…` options; `CreateOrUpdateStream` / `CreateOrUpdateConsumer` apply them.
+- `Delay` (`StaticDelay`, `MaxRetryDelay`): the nack delay for each redelivery. Returning `TermSignal` terminates the message.
 
-Protobuf (`proto`) and the `common` package for observability are utilized across these layers to ensure consistency and efficiency.
+### Settlement rules
 
-## Getting Started
+- A message that no stage acks or nacks within the process-ack wait (`WithProcessAckWaitStreamSource`, default 10s) is nacked.
+- `msg.SetNackDelay(d)` overrides the source's `Delay` for one message; `SetNackDelay(TermSignal)` terminates it.
+- A `DiscardNew` stream keeps one message per subject unless `WithMaxMsgsPerSubject` is set.
 
-### Prerequisites
+## Getting started
 
--   Go 1.24.2 or higher (as required by `go.mod`).
--   A running NATS server with JetStream enabled. Per-key TTLs (`coordination.Mutex.TryLock` with a TTL) need NATS Server 2.11 or higher.
+Requirements:
 
-### Installation
+- Go as declared in [`go.mod`](go.mod).
+- A NATS server with JetStream enabled (`nats-server -js`). Per-key TTLs (`coordination.Mutex.TryLock` with a TTL) need NATS Server 2.11 or higher.
 
 ```bash
 go get github.com/pnvasko/nats-jetstream-flow
 ```
 
-## Examples
-Explore the `examples/` directory for usage patterns, including:
-- Distributed metrics on `ObjectStore` (`examples/handlers/metrics_collection.go`, `examples/models`, and the tests in `examples/metrics_test.go` and `examples/metrics_watch_test.go`).
-- Stream-processing pipelines built from `StreamSource`, `flow` stages and `StreamSinkProducer`: a command-line app with CDC, worker, search-collector and scatter-gather services (`go run ./examples --help`; see `examples/scatter_gather.go` and `examples/workers`). `examples/map_reduce.go` holds a map-reduce pipeline that is not wired into that app.
-- Setting up NATS connections, logging, and tracing using the `common` package.
+```go
+nc, js, err := nats_jetstream_flow.Connect(ctx, nats_jetstream_flow.ConnectionConfig{
+	URL:  "nats://localhost:4222",
+	Name: "orders-worker",
+})
+if err != nil {
+	return err
+}
+defer nc.Close()
+// Build a StreamSource on js, chain flow stages with Via, end with a sink.
+```
+
+## Module metadata
+
+Every module README starts with YAML frontmatter. It is the single source of truth for the module catalog, library discovery, semantic search and doc validation. The prose below it is for humans.
+
+| Field | Required | Rule |
+|---|---|---|
+| `name` | yes | Kebab-case. Equals the directory name; `nats-jetstream-flow` for the root. |
+| `import` | yes | Go import path of the package. |
+| `type` | yes | `library` (root), `package`, or `schema` (generated types). |
+| `language` | yes | `go`. |
+| `stability` | yes | `stable`, `beta`, or `experimental`. |
+| `description` | yes | One sentence, at most 120 characters. Says what it does, not how. |
+| `capabilities` | yes | Kebab-case verbs/nouns a caller searches for (`distributed-locking`). |
+| `exports` | yes | Exported identifiers worth finding. Each must exist in the package. |
+| `uses` | yes | In-repo modules the package imports, by `name`. Empty list if none. |
+| `dependencies` | yes | External runtime services (`nats-jetstream`). Empty list if none. |
+| `keywords` | no | Extra search terms not already in `capabilities`. |
+| `agents` | no | Path to the module's `AGENTS.md`, when one exists. |
+
+Discovery: a module is any directory whose `README.md` has this frontmatter. Modules are sorted by path; hidden directories, `doc/`, `potential_new_block/`, `testdata/` and `vendor/` are skipped.
+
+The frontmatter is read by `tools/docs`:
+
+```bash
+go run ./tools/docs check    # validate every module README; fail if the catalog is stale
+go run ./tools/docs catalog  # regenerate docs/libraries.md from the frontmatter
+go run ./tools/docs json     # print the catalog as JSON, for indexing and search
+```
+
+[`docs/libraries.md`](docs/libraries.md) is generated; edit the READMEs instead. `check` runs in CI on every push and pull request and fails when:
+
+- a required field is missing, an unknown field is present, or a value breaks its rule;
+- `name` does not match the directory, or two modules share a name;
+- `import` is not this module's path or a package below the README's directory;
+- an `exports` entry is not an exported top-level identifier in the package's non-test files;
+- `uses` differs from the in-repo imports of those files;
+- `agents` names a missing file, or the module is missing from the root `AGENTS.md`;
+- `docs/libraries.md` differs from what `catalog` would write.
 
 ## License
-This project is licensed under the MIT License - see the LICENSE file for details.
+
+MIT. See [LICENSE](LICENSE).
