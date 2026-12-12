@@ -147,7 +147,7 @@ func (w *WaitGroup) Add(ctx context.Context, groupId string, delta int) error {
 		}
 		return fmt.Errorf("waitgroup add failed on attempt %d: %w", i+1, updateErr)
 	}
-	return fmt.Errorf("waitgroup add failed after %d attempts due to conflicts: last error: %s", w.maxRetryAttempts, lastErr.Error())
+	return fmt.Errorf("waitgroup add failed after %d attempts due to conflicts: last error: %w", w.maxRetryAttempts, lastErr)
 }
 
 func (w *WaitGroup) Done(ctx context.Context, groupId string) error {
