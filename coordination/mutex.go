@@ -58,7 +58,7 @@ type Mutex struct {
 //	kv: The NATS JetStream KeyValue store to use for the lock.
 //	key: The unique identifier for this lock in the KV store.
 //	renewalInterval: How often the lock should attempt to renew its lease. Must be > 0.
-//	maxRetries: How many times Lock may lose the race for a released lock to another instance,
+//	maxRetries: How many times Lock may lose the race for a lock it saw released to another instance,
 //	            and how many attempts Unlock makes on revision conflicts (0 for unlimited). Waiting while
 //	            the lock is held does not count; bound it with the context passed to Lock.
 //	maxLockDuration: The maximum time an instance can hold the lock. If exceeded, a deadlock warning is logged.
@@ -193,10 +193,13 @@ func (m *Mutex) expireLeaseLocked() bool {
 // notifying watchers.
 //
 // Waiting while the lock is held is bounded only by ctx. maxRetries limits how many times
-// Lock may lose the race for a released lock to another instance.
+// Lock may lose the race for a released lock to another instance. Only a release Lock saw
+// on the watch (a delete or purge, or the key found absent) counts: a lock that expired
+// silently and was taken by another instance before Lock's next poll looks like a lock still
+// held, so losing it is not counted.
 //
 // Returns ErrLockHeld if this instance already holds the lock.
-// Returns ErrMaxRetriesExceeded once maxRetries races for the released lock have been lost.
+// Returns ErrMaxRetriesExceeded once maxRetries races for a lock seen released have been lost.
 // Returns the cause of ctx (such as context.Canceled or context.DeadlineExceeded) if ctx ends.
 func (m *Mutex) Lock(ctx context.Context) error {
 	m.logger.Ctx(ctx).Debug("starting lock acquisition attempt")

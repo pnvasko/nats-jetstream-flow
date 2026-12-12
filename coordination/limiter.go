@@ -241,35 +241,43 @@ func (l *Limiter) AllowN(ctx context.Context, key string, limit Limit, n int) (r
 		span.End()
 	}()
 
+	ctx, stop := l.callContext(ctx)
+	defer stop()
+
 	interval := limit.interval()
 	increment := interval * time.Duration(n)
 
 	var lastErr error
 	for attempt := 1; attempt <= l.maxRetryAttempts; attempt++ {
-		if err := l.checkDone(ctx); err != nil {
+		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 
 		tat, revision, err := l.getTAT(ctx, key)
 		if err != nil {
-			return nil, err
+			return nil, stopped(ctx, err)
 		}
 		now := l.now().UnixNano()
+		if int64(window) > math.MaxInt64-now {
+			return nil, fmt.Errorf("%w: burst window %s of %s ends past the largest Unix-nanosecond time",
+				ErrInvalidLimit, window, limit)
+		}
 		if tat < now {
 			tat = now
 		}
-		newTAT := tat + int64(increment)
-		allowAt := newTAT - int64(window)
-
-		if now < allowAt {
+		// The events fit if the state, pushed on by increment, stays within window of now.
+		// Compared as distances from now, so a stored time near the int64 limit cannot overflow.
+		ahead := tat - now
+		if slack := int64(window - increment); ahead > slack {
 			return &LimitResult{
 				Limit:      limit,
 				Allowed:    false,
-				Remaining:  remaining(window, tat-now, interval),
-				RetryAfter: time.Duration(allowAt - now),
-				ResetAfter: time.Duration(tat - now),
+				Remaining:  remaining(window, ahead, interval),
+				RetryAfter: time.Duration(ahead - slack),
+				ResetAfter: time.Duration(ahead),
 			}, nil
 		}
+		newTAT := tat + int64(increment) // at most now + window, checked above
 
 		value := []byte(strconv.FormatInt(newTAT, 10))
 		if revision == 0 {
@@ -279,6 +287,9 @@ func (l *Limiter) AllowN(ctx context.Context, key string, limit Limit, n int) (r
 		} else {
 			_, err = l.kv.Update(ctx, key, value, revision)
 		}
+		if err == nil && l.closed.Load() {
+			err = ErrLimiterClosed // the write may have landed, but Close has returned: do not report Allowed
+		}
 		if err == nil {
 			return &LimitResult{
 				Limit:      limit,
@@ -287,8 +298,11 @@ func (l *Limiter) AllowN(ctx context.Context, key string, limit Limit, n int) (r
 				ResetAfter: time.Duration(newTAT - now),
 			}, nil
 		}
+		if errors.Is(err, ErrLimiterClosed) {
+			return nil, err
+		}
 		if !errors.Is(err, jetstream.ErrKeyExists) && !isJSWrongLastSequence(err) {
-			return nil, fmt.Errorf("limiter update of key '%s' failed: %w", key, err)
+			return nil, stopped(ctx, fmt.Errorf("limiter update of key '%s' failed: %w", key, err))
 		}
 		lastErr = err
 		if attempt < l.maxRetryAttempts {
@@ -318,14 +332,18 @@ func (l *Limiter) Reset(ctx context.Context, key string) error {
 	if l.closed.Load() {
 		return ErrLimiterClosed
 	}
+	ctx, stop := l.callContext(ctx)
+	defer stop()
 	if err := l.kv.Purge(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return fmt.Errorf("failed to reset limiter key '%s': %w", key, err)
+		return stopped(ctx, fmt.Errorf("failed to reset limiter key '%s': %w", key, err))
 	}
 	return nil
 }
 
-// Close stops the limiter: calls in progress and later calls return ErrLimiterClosed. The
-// state in the bucket is kept.
+// Close stops the limiter: later calls return ErrLimiterClosed, and calls in progress stop
+// waiting on the bucket and return it too. A call whose write lands just as Close runs may
+// have recorded its events, but it does not report them as allowed. The state in the bucket
+// is kept.
 func (l *Limiter) Close() {
 	l.closed.Store(true)
 	l.cancel()
@@ -347,14 +365,24 @@ func (l *Limiter) DeleteBucket(ctx context.Context) error {
 func (l *Limiter) Scope() string  { return l.scope }
 func (l *Limiter) Bucket() string { return l.bucketName }
 
-func (l *Limiter) checkDone(ctx context.Context) error {
-	if err := context.Cause(ctx); err != nil {
-		return err
+// callContext returns ctx, ended with cause ErrLimiterClosed when the limiter closes, so Close
+// interrupts calls blocked on the bucket.
+func (l *Limiter) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stopAfter := context.AfterFunc(l.ctx, func() { cancel(ErrLimiterClosed) })
+	return ctx, func() {
+		stopAfter()
+		cancel(nil)
 	}
-	if l.ctx.Err() != nil {
-		return ErrLimiterClosed
+}
+
+// stopped returns why ctx ended if it has, so a bucket call cut short by Close or by the
+// caller reports that, not the transport error it caused; otherwise err.
+func stopped(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
 	}
-	return nil
+	return err
 }
 
 func (l *Limiter) sleep(ctx context.Context) error {
@@ -365,8 +393,6 @@ func (l *Limiter) sleep(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return context.Cause(ctx)
-	case <-l.ctx.Done():
-		return ErrLimiterClosed
 	}
 }
 

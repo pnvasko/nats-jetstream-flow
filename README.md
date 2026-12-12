@@ -84,7 +84,7 @@ Runnable demonstrations live in [`examples/`](examples/).
 
 Package `nats_jetstream_flow` connects the `flow` model to JetStream.
 
-- `Connect` / `ConnectionConfig`: connect to NATS (credentials file, TLS, reconnect and ping settings) and open JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors.
+- `Connect` / `ConnectionConfig`: connect to NATS (credentials file, TLS, reconnect and ping settings) and open JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors (a URL whose password holds an unencoded `/`, `?` or `#` is rejected).
 - `StreamSource[T]`: a pull consumer that decodes each message into `T` (a `flow.MessageData`, usually a generated protobuf pointer) and acks, nacks or terminates it as downstream stages report back.
 - `StreamSinkProducer[T]`: publishes flow messages to a JetStream stream and settles the input message once publishing completes.
 - `NewStreamConfig` / `NewConsumerConfig` with `With…` options; `CreateOrUpdateStream` / `CreateOrUpdateConsumer` apply them.

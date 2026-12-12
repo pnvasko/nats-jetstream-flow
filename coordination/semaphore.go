@@ -469,10 +469,14 @@ type Permit struct {
 	id   string
 	lost chan struct{}
 
-	released atomic.Bool
-	// leaseUntil and timer are guarded by s.mu.
+	// releaseMu serialises Release; released is set once a release has gone through.
+	releaseMu sync.Mutex
+	released  bool
+	// leaseUntil, timer and releasing are guarded by s.mu. releasing is set while Release
+	// writes, so a renewal that finds the holder gone does not report the permit lost.
 	leaseUntil time.Time
 	timer      *time.Timer
+	releasing  bool
 	lostOnce   sync.Once
 }
 
@@ -485,9 +489,12 @@ func (p *Permit) ID() string { return p.id }
 func (p *Permit) Lost() <-chan struct{} { return p.lost }
 
 // Release gives the permit back. Releasing it again does nothing. It returns ErrPermitLost
-// if the lease had already run out.
+// if the lease had already run out. If it fails with another error, the permit is still
+// held (and still renewed, so Lost still reports its loss): call Release again.
 func (p *Permit) Release(ctx context.Context) (err error) {
-	if p.released.Swap(true) {
+	p.releaseMu.Lock()
+	defer p.releaseMu.Unlock()
+	if p.released {
 		return nil
 	}
 	s := p.s
@@ -501,9 +508,8 @@ func (p *Permit) Release(ctx context.Context) (err error) {
 	}()
 
 	s.mu.Lock()
-	_, held := s.permits[p.id]
-	delete(s.permits, p.id)
-	p.timer.Stop()
+	held := s.permits[p.id] == p
+	p.releasing = true
 	s.mu.Unlock()
 
 	removed, err := s.update(ctx, func(st *semaphoreState, _ int64) (bool, error) {
@@ -511,9 +517,18 @@ func (p *Permit) Release(ctx context.Context) (err error) {
 		st.Holders, ok = removeEntry(st.Holders, p.id)
 		return ok, nil
 	})
+
+	s.mu.Lock()
+	p.releasing = false
+	if err == nil && s.permits[p.id] == p {
+		delete(s.permits, p.id)
+		p.timer.Stop()
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to release permit %s of semaphore '%s': %w", p.id, s.key, err)
 	}
+	p.released = true
 	if !held || !removed {
 		return ErrPermitLost
 	}
@@ -643,7 +658,7 @@ func (s *Semaphore) renew(ctx context.Context) {
 		case renewedHolders[id]:
 			p.leaseUntil = time.Unix(0, expires)
 			p.timer.Reset(time.Until(p.leaseUntil))
-		case held[id]:
+		case held[id] && !p.releasing:
 			s.loseLocked(p)
 		}
 	}

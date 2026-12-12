@@ -34,7 +34,21 @@ func TestMutexLockWaitsWhileHeld(t *testing.T) {
 	require.False(t, waiter.IsAcquired())
 }
 
+// attemptSignalKV reports each Create attempt, so a test can act right after one.
+type attemptSignalKV struct {
+	jetstream.KeyValue
+	attempts chan error
+}
+
+func (kv attemptSignalKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	rev, err := kv.KeyValue.Create(ctx, key, value, opts...)
+	kv.attempts <- err
+	return rev, err
+}
+
 // A waiter must take the lock promptly when the holder releases it, not on its next poll.
+// The release comes right after a failed attempt once the poll interval has reached its
+// cap (2s, at least 1.6s with jitter), so only the watch can explain a quick acquisition.
 func TestMutexLockWakesOnRelease(t *testing.T) {
 	setEnvironment(t, "test.MutexLockRetries")
 	tc, err := getJSHelpers(t)
@@ -47,7 +61,8 @@ func TestMutexLockWakesOnRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, holder.TryLock(tc.ctx, 0))
 
-	waiter, err := NewMutex(kv, "lock", time.Second, 0, 0, tc.logger)
+	signal := attemptSignalKV{KeyValue: kv, attempts: make(chan error, 64)}
+	waiter, err := NewMutex(signal, "lock", time.Second, 0, 0, tc.logger)
 	require.NoError(t, err)
 	acquired := make(chan time.Time, 1)
 	go func() {
@@ -58,12 +73,20 @@ func TestMutexLockWakesOnRelease(t *testing.T) {
 		acquired <- time.Now()
 	}()
 
-	time.Sleep(3 * time.Second) // long enough for the poll interval to reach its maximum
+	// Backoff doubles from 50ms per failed attempt, so after the sixth it is at the cap.
+	for failed := 0; failed < 6; failed++ {
+		select {
+		case err := <-signal.attempts:
+			require.ErrorIs(t, err, jetstream.ErrKeyExists)
+		case <-time.After(10 * time.Second):
+			t.Fatal("waiter stopped attempting")
+		}
+	}
 	released := time.Now()
 	require.NoError(t, holder.Unlock(tc.ctx))
 	select {
 	case at := <-acquired:
-		require.Less(t, at.Sub(released), 500*time.Millisecond, "waiter took the released lock late")
+		require.Less(t, at.Sub(released), time.Second, "waiter took the released lock on a poll, not on the watch")
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter never took the released lock")
 	}
