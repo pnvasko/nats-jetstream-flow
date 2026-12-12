@@ -265,35 +265,45 @@ func TestWaitGroup(t *testing.T) {
 
 		var testWg sync.WaitGroup // Standard waitgroup for test coordination
 
+		// added[i] is closed once Add number i has succeeded. Done number i waits for it, so
+		// Adds and Dones still interleave but the count can never be driven below zero
+		// (which WaitGroup rightly rejects). A Done that fails is then a real failure.
+		added := make([]chan struct{}, numOps)
+		for i := range added {
+			added[i] = make(chan struct{})
+		}
+
 		testWg.Add(numOps) // Add goroutines
 		for i := 0; i < numOps; i++ {
-			go func() {
+			go func(i int) {
 				defer testWg.Done()
 				addCtx, cancel := context.WithTimeout(tc.ctx, longWait)
 				defer cancel()
 				if err := dwg.Add(addCtx, groupId, 1); err != nil {
-					t.Errorf("Concurrent Add failed: %v", err) // Use Errorf for concurrent tests
+					t.Errorf("Concurrent Add %d failed: %v", i, err) // Use Errorf for concurrent tests
+					return
 				}
-			}()
+				close(added[i])
+			}(i)
 		}
 
-		testWg.Add(numOps) // Done goroutines (can run concurrently with Add)
-
+		testWg.Add(numOps) // Done goroutines (run concurrently with the remaining Adds)
 		for i := 0; i < numOps; i++ {
-			go func() {
+			go func(i int) {
 				defer testWg.Done()
+				select {
+				case <-added[i]:
+				case <-time.After(longWait):
+					return // the matching Add failed and was already reported
+				}
 				// Add a small random delay to increase interleaving chances
 				time.Sleep(time.Duration(rand.Intn(10)) * time.Millisecond)
 				doneCtx, cancel := context.WithTimeout(tc.ctx, longWait)
 				defer cancel()
 				if err := dwg.Done(doneCtx, groupId); err != nil {
-					// It's possible Done might temporarily fail if Adds haven't completed
-					// But it should eventually succeed if retried (which Done does internally)
-					// So log error but don't fail test immediately unless persistent
-					t.Logf("Concurrent Done potentially failed (may retry): %v", err)
-					// Re-check final state instead of failing here
+					t.Errorf("Concurrent Done %d failed: %v", i, err)
 				}
-			}()
+			}(i)
 		}
 		// Wait for Add/Done operations to seem complete
 		testWg.Wait()
