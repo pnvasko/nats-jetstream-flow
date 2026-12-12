@@ -226,12 +226,29 @@ func (ss *StreamSinkProducer[T]) In() chan<- any {
 	return ss.in
 }
 
+// AwaitCompletion waits until the input has ended (the processing loop has exited) and every
+// consume and completion task it submitted has finished, so every input has been settled.
 func (ss *StreamSinkProducer[T]) AwaitCompletion(timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case <-ss.done:
+	case <-timer.C:
+		return fmt.Errorf("stream sink %q: timeout after %s waiting for input to end", ss.name, timeout)
+	}
+
+	// The loop has exited, so nothing calls wg.Add any more and waiting on wg is safe.
+	tasksDone := make(chan struct{})
+	go func() {
+		ss.wg.Wait()
+		close(tasksDone)
+	}()
+	select {
+	case <-tasksDone:
 		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("await completion timeout")
+	case <-timer.C:
+		return fmt.Errorf("stream sink %q: timeout after %s waiting for submitted tasks", ss.name, timeout)
 	}
 }
 

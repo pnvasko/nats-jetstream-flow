@@ -234,3 +234,54 @@ func TestStreamSinkProducerSettlesAfterCompletion(t *testing.T) {
 		}
 	}
 }
+
+// ASTRA-8: AwaitCompletion must wait for submitted completion tasks, not only for the input loop.
+func TestStreamSinkProducerAwaitCompletionWaitsForTasks(t *testing.T) {
+	baseCtx, logger, nc, js, err := getJS(t)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	tracer := trace.NewNoopTracerProvider().Tracer("test.stream_sink_producer.await")
+	streamConfig, err := NewStreamConfig("test_stream_await_01", []string{"test.await.>"}, WithCleanupTtl(5*time.Minute))
+	require.NoError(t, err)
+	sinkConfig, err := NewStreamSinkConfig(streamConfig)
+	require.NoError(t, err)
+
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	noop := func(context.Context, *flow.Future[*Message]) error { return nil }
+	complete := func(context.Context, *flow.Messages) error {
+		close(started)
+		<-gate // completion work still in progress
+		return nil
+	}
+
+	sink, err := NewStreamSinkProducer[*Message](baseCtx, "await_sink", js, noop, complete, sinkConfig, tracer, logger)
+	require.NoError(t, err)
+	require.NoError(t, sink.Run())
+
+	msg, err := NewMessage("await-1", []byte("x"))
+	require.NoError(t, err)
+	sink.In() <- msg
+	<-started
+	close(sink.In()) // input ends while the completion task is still running
+
+	require.Error(t, sink.AwaitCompletion(300*time.Millisecond), "AwaitCompletion must not return while a completion task is running")
+	select {
+	case <-msg.Done():
+		t.Fatal("input must not be settled before its completion finishes")
+	default:
+	}
+
+	close(gate)
+	require.NoError(t, sink.AwaitCompletion(5*time.Second))
+	select {
+	case <-msg.Acked():
+	default:
+		t.Fatal("after AwaitCompletion returns, the input must already be acked")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, sink.Close(ctx))
+}
