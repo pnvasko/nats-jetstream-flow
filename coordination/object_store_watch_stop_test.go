@@ -47,13 +47,15 @@ type watchKV struct {
 	watches  atomic.Int32
 }
 
+// watches counts watchers handed out, only once they exist: cancelling while one is still
+// being created would leave nothing to stop.
 func (kv *watchKV) Watch(ctx context.Context, keys string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
-	kv.watches.Add(1)
 	kv.mu.Lock()
 	if len(kv.scripted) > 0 {
 		w := kv.scripted[0]
 		kv.scripted = kv.scripted[1:]
 		kv.mu.Unlock()
+		kv.watches.Add(1)
 		return w, nil
 	}
 	kv.mu.Unlock()
@@ -61,6 +63,7 @@ func (kv *watchKV) Watch(ctx context.Context, keys string, opts ...jetstream.Wat
 	if err != nil {
 		return nil, err
 	}
+	defer kv.watches.Add(1)
 	return &stopErrWatcher{KeyWatcher: inner, stopErr: kv.stopErr}, nil
 }
 
