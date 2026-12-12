@@ -62,6 +62,15 @@ func WithMaxRetryAttempts[T interface{ setMaxRetryAttempts(int) }](n int) StoreO
 	}
 }
 
+// WithLeaseTTL sets how long a lease lasts without renewal: a Semaphore permit or place in
+// its queue. It is renewed every third of that, and freed that long after its instance dies.
+func WithLeaseTTL[T interface{ setLeaseTTL(time.Duration) }](ttl time.Duration) StoreOption[T] {
+	return func(s T) error {
+		s.setLeaseTTL(ttl)
+		return nil
+	}
+}
+
 // func SetValue[T any, R any](setter func(T) *R, value R) StoreOption[T] {
 func SetValue[T ~*U, U any, R any](setter func(T) *R, value R) StoreOption[T] {
 	return func(target T) error {

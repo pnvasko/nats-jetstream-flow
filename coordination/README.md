@@ -4,7 +4,7 @@ import: github.com/pnvasko/nats-jetstream-flow/coordination
 type: package
 language: go
 stability: stable
-description: Distributed state store, mutex, wait group and rate limiter built on JetStream Key-Value.
+description: Distributed state store, mutex, semaphore, wait group and rate limiter on JetStream Key-Value.
 capabilities:
   - distributed-state
   - optimistic-concurrency
@@ -13,6 +13,8 @@ capabilities:
   - lease-management
   - distributed-wait-group
   - rate-limiting
+  - distributed-semaphore
+  - fifo-queue
   - kv-watch
 exports:
   - Object
@@ -29,6 +31,11 @@ exports:
   - Limit
   - PerSecond
   - LimitResult
+  - Semaphore
+  - NewSemaphore
+  - Permit
+  - SemaphoreStatus
+  - WithLeaseTTL
   - StoreOption
   - WithScope
   - WithBucketName
@@ -39,6 +46,9 @@ exports:
   - ErrLockAlreadyHeldByOther
   - ErrLockLost
   - ErrMaxRetriesExceeded
+  - ErrNoPermitAvailable
+  - ErrPermitLost
+  - ErrCapacityMismatch
 uses:
   - common
   - proto
@@ -51,6 +61,7 @@ keywords:
   - read-modify-write
   - compare-and-set
   - barrier
+  - concurrency-limit
 agents: AGENTS.md
 ---
 
@@ -64,6 +75,7 @@ Primitives for many instances of a service that share one JetStream server. All 
 | `Mutex` | An exclusive lock on one KV key, renewed while held | bucket you pass in |
 | `WaitGroup` | `Add` / `Done` / `Wait` across instances, per group ID | `wait_group_default` |
 | `Limiter` | Rate limits per key (GCRA), shared by every instance | `limiter_default` |
+| `Semaphore` | At most N permits held at once, handed out first come, first served | `semaphore_default` |
 
 Bucket names are `<prefix>_<scope>`. Set them with `WithScope`, `WithBucketPrefix` or `WithBucketName`. A constructor creates its bucket, or opens it if it already exists; an existing bucket keeps its own configuration.
 
@@ -124,6 +136,31 @@ if err == nil && !res.Allowed {
 - Use `NewLimit(rate, period, burst)` for a burst size different from the rate.
 - Keys expire after `WithCleanupTTL` (default 24h) without requests. A limit whose burst window exceeds that TTL is rejected.
 - Each instance uses its own clock, so clock skew between instances loosens or tightens the limit by about the skew.
+
+## Semaphore
+
+```go
+sem, err := coordination.NewSemaphore(ctx, js, "exports", 3, tracer, logger)
+defer sem.Close()
+
+permit, err := sem.Acquire(ctx)   // waits in a FIFO queue shared by every instance
+if err != nil { … }
+defer permit.Release(ctx)
+
+select {
+case <-permit.Lost():             // lease ran out: another instance may hold it now
+	return
+default:
+}
+```
+
+- Permits and places in the queue are leases (`WithLeaseTTL`, default 15s), renewed in the background every third of that. An instance that dies frees its permits, and leaves the queue, once its leases run out.
+- `Permit.Lost()` is closed if this instance's lease runs out, for example after renewals fail or after `Close`. Check it before work that must stay within the limit.
+- `TryAcquire` returns `ErrNoPermitAvailable` instead of waiting. It does not take a permit that a queued waiter is entitled to.
+- If `ctx` ends, `Acquire` gives up its place in the queue. `Close` interrupts waiting `Acquire` calls and stops renewals; it does not release held permits.
+- Every instance using a key must use the same capacity (`ErrCapacityMismatch` otherwise). An unused semaphore takes the capacity of the next instance to use it.
+- The bucket has no TTL. An existing bucket's TTL must be at least the lease TTL.
+- Leases are compared with each instance's clock, so clock skew shortens or lengthens them by about the skew.
 
 ## Requirements
 

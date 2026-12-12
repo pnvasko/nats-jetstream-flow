@@ -55,7 +55,7 @@ A Go toolkit for building reliable distributed workflows, state management, and 
 
 - **Stream processing:** consume JetStream messages, pass them through composable stages (map, split, fan-out, merge), and publish results back to JetStream with explicit ack/nack handling.
 - **Distributed shared state:** application state in JetStream KV, readable and writable by many instances, with optimistic concurrency (read-modify-write retried on `ErrWrongLastSequence`).
-- **Coordination primitives:** distributed mutexes, wait groups and rate limiters on JetStream KV.
+- **Coordination primitives:** distributed mutexes, FIFO semaphores, wait groups and rate limiters on JetStream KV.
 - **Observability:** OpenTelemetry tracing and structured logging wired through every component.
 
 The flow model is inspired by [go-streams](https://github.com/reugn/go-streams), tailored to JetStream and to persistent KV state.
@@ -66,7 +66,7 @@ The flow model is inspired by [go-streams](https://github.com/reugn/go-streams),
 |---|---|---|
 | [root](#root-package) | `github.com/pnvasko/nats-jetstream-flow` | Connecting to NATS, consuming from and publishing to JetStream streams |
 | [flow](flow/README.md) | `…/flow` | Composable in-process stages: `Map`, `Split`, `FanOut`, `Merge`, sinks |
-| [coordination](coordination/README.md) | `…/coordination` | KV-backed `ObjectStore`, `Mutex`, `WaitGroup`, `Limiter` |
+| [coordination](coordination/README.md) | `…/coordination` | KV-backed `ObjectStore`, `Mutex`, `Semaphore`, `WaitGroup`, `Limiter` |
 | [common](common/README.md) | `…/common` | Logger, OpenTelemetry setup, `RunGroup`, `SafeWaitGroup` |
 | [proto](proto/README.md) | `…/proto/v1` | Protobuf wire types (`Message`, metrics, search) |
 
@@ -76,7 +76,7 @@ Runnable demonstrations live in [`examples/`](examples/).
 
 1. **Source → stages → sink.** A `StreamSource` feeds JetStream messages into a chain of `flow` stages that ends in a sink such as `StreamSinkProducer`. Each message is acked, nacked (with a delay) or terminated once processing finishes.
 2. **Shared state.** Stages read and update shared state through `coordination.ObjectStore`, which handles KV read-modify-write, retries and per-key locking.
-3. **Coordination.** `Mutex`, `WaitGroup` and `Limiter` give distributed instances exclusive sections, barriers and rate limits over the same JetStream server.
+3. **Coordination.** `Mutex`, `Semaphore`, `WaitGroup` and `Limiter` give distributed instances exclusive sections, concurrency limits, barriers and rate limits over the same JetStream server.
 
 `proto` defines the wire format and `common` the observability used across all layers.
 
