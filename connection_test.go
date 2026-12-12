@@ -2,6 +2,7 @@ package nats_jetstream_flow
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -112,13 +113,40 @@ func TestConnectDoesNotLeakCredentialsFromBadURL(t *testing.T) {
 	for _, u := range []string{
 		"nats://user:secret@bad host:4222",
 		"nats://ok:4222, nats://secret-token@bad host:4222",
+		"nats://user:se%zzcret@host:4222",
 	} {
 		_, _, err := Connect(context.Background(), ConnectionConfig{URL: u})
 		require.Error(t, err, u)
 		require.NotContains(t, err.Error(), "secret", u)
+		require.NotContains(t, err.Error(), "zz", u)
 		var urlErr *url.Error
-		require.ErrorAs(t, err, &urlErr, "the nats.go error stays reachable")
+		require.ErrorAs(t, err, &urlErr, "the parse error stays reachable")
 	}
+}
+
+// net/url ends the host at the first '/', '?' or '#', so an unencoded one in a password splits
+// it: part of the password becomes the host or port and shows up in errors, or gets dialed.
+// A quote is escaped in url.Error's text, so the raw password never matches it.
+func TestConnectRejectsUnencodedDelimitersInCredentials(t *testing.T) {
+	for _, u := range []string{
+		"nats://user:s3cr?3t@bad host:4222",
+		"nats://user:s3cr/3t@bad host:4222",
+		"nats://user:s3cr#3t@host:4222",
+		"nats://s3cr?3t@127.0.0.1:1", // parses, with host "s3cr"
+		`nats://user:s3cr"3t@bad host:4222`,
+	} {
+		_, _, err := Connect(context.Background(), ConnectionConfig{URL: u})
+		require.Error(t, err, u)
+		require.NotContains(t, err.Error(), "s3cr", u)
+		require.NotContains(t, err.Error(), "3t", u)
+	}
+}
+
+// redact replaces credentials only where they precede '@', so a short user name does not
+// garble the rest of the message.
+func TestRedactLeavesTextOutsideTheURLAlone(t *testing.T) {
+	err := redact(fmt.Errorf("connect to nats [h:4222]: dial %q", "nats://nats@h:4222"), "nats://nats@h:4222")
+	require.Equal(t, `connect to nats [h:4222]: dial "nats://redacted@h:4222"`, err.Error())
 }
 
 func TestConnectRejectsInvalidConfig(t *testing.T) {

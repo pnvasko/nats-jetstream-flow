@@ -174,6 +174,9 @@ func (r *repo) validate() []string {
 		if m.Name != wantName {
 			bad("name %q must be %q", m.Name, wantName)
 		}
+		if !kebab.MatchString(m.Name) {
+			bad("name %q must be kebab-case", m.Name)
+		}
 		if other, dup := seen[m.Name]; dup {
 			bad("name %q is also used by %s", m.Name, other)
 		}

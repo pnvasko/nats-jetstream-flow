@@ -103,7 +103,8 @@ func (cfg ConnectionConfig) NatsOptions() ([]nats.Option, error) {
 // turned off for it, whatever Options say), so a wrong address or bad credentials surface
 // here instead of as a connection that silently keeps retrying. Once connected, a lost
 // connection is re-established as configured. Server addresses in errors have credentials
-// removed. If ctx ends before the connection is up, Connect returns the context error and
+// removed; a URL whose user name or password holds an unencoded '/', '?' or '#' is rejected
+// before dialing, because it cannot be parsed without splitting the password. If ctx ends before the connection is up, Connect returns the context error and
 // closes the connection when it eventually completes.
 func Connect(ctx context.Context, cfg ConnectionConfig, jsOpts ...jetstream.JetStreamOpt) (*nats.Conn, jetstream.JetStream, error) {
 	opts, err := cfg.NatsOptions()
@@ -115,6 +116,11 @@ func Connect(ctx context.Context, cfg ConnectionConfig, jsOpts ...jetstream.JetS
 	servers := cfg.URL
 	if strings.TrimSpace(servers) == "" {
 		servers = nats.DefaultURL
+	}
+	for i, s := range splitServers(servers) {
+		if _, err := parseServerURL(s); err != nil {
+			return nil, nil, fmt.Errorf("connect to nats [%s]: server URL %d: %w", serverHosts(servers), i+1, err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("connect to nats [%s]: %w", serverHosts(servers), err)
@@ -164,29 +170,80 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// redact removes the user-info part of every URL in urls from err's text. nats.go puts the
-// raw URL into some errors, for example when it cannot parse it.
-func redact(err error, urls string) error {
-	msg := err.Error()
-	changed := false
+// splitServers splits a comma-separated server list the way nats.go does.
+func splitServers(urls string) []string {
+	var out []string
 	for _, s := range strings.Split(urls, ",") {
-		s = strings.TrimSpace(s)
-		if i := strings.Index(s, "://"); i >= 0 {
-			s = s[i+3:]
-		}
-		if i := strings.IndexAny(s, "/?#"); i >= 0 {
-			s = s[:i]
-		}
-		at := strings.LastIndex(s, "@")
-		if at <= 0 {
-			continue
-		}
-		if userinfo := s[:at]; strings.Contains(msg, userinfo) {
-			msg = strings.ReplaceAll(msg, userinfo, "redacted")
-			changed = true
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
 		}
 	}
-	if !changed {
+	return out
+}
+
+// userInfo returns the text before the last '@' of a server URL, scheme removed: everything
+// that may be a user name, password or token.
+func userInfo(s string) (string, bool) {
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	at := strings.LastIndex(s, "@")
+	if at <= 0 {
+		return "", false
+	}
+	return s[:at], true
+}
+
+// parseServerURL parses one server URL as nats.go will, and returns an error whose text
+// holds no part of the URL's credentials.
+//
+// net/url ends the host at the first '/', '?' or '#'. A password holding one of them unencoded
+// would be split: part of it read as the host or port, and quoted in errors. Such a URL is
+// rejected. A URL with credentials that fails to parse is reported without the URL itself.
+func parseServerURL(s string) (*url.URL, error) {
+	if !strings.Contains(s, "://") {
+		s = "nats://" + s
+	}
+	userinfo, hasUser := userInfo(s)
+	if hasUser && strings.ContainsAny(userinfo, "/?#") {
+		return nil, errors.New("the text before its last '@' holds '/', '?' or '#': percent-encode them in the user name and password")
+	}
+	u, err := url.Parse(s)
+	if err == nil || !hasUser {
+		return u, err
+	}
+	reason := "cannot be parsed"
+	var urlErr *url.Error
+	var escErr url.EscapeError
+	switch {
+	case errors.As(err, &escErr):
+		reason = "invalid percent-encoding" // the error quotes the bad escape, which may be part of a password
+	case errors.As(err, &urlErr):
+		reason = urlErr.Err.Error() // with '/', '?' and '#' ruled out above, this names only the host part
+	}
+	return nil, &redactedError{msg: "parse: " + reason, err: err}
+}
+
+// redact removes the credentials of every URL in urls from err's text. Connect checks the
+// URLs before dialing, so nats.go should never echo credentials; this is a second guard.
+// Only text followed by '@' is replaced, so a user name such as "nats" leaves the rest of the
+// message alone.
+func redact(err error, urls string) error {
+	msg := err.Error()
+	for _, s := range splitServers(urls) {
+		userinfo, ok := userInfo(s)
+		if !ok {
+			continue
+		}
+		forms := []string{userinfo}
+		if u, err := parseServerURL(s); err == nil && u.User != nil {
+			forms = append(forms, u.User.String())
+		}
+		for _, f := range forms {
+			msg = strings.ReplaceAll(msg, f+"@", "redacted@")
+		}
+	}
+	if msg == err.Error() {
 		return err
 	}
 	return &redactedError{msg: msg, err: err}
@@ -200,11 +257,7 @@ func serverHosts(urls string) string {
 	}
 	var hosts []string
 	for _, s := range strings.Split(urls, ",") {
-		s = strings.TrimSpace(s)
-		if !strings.Contains(s, "://") {
-			s = "nats://" + s
-		}
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
+		if u, err := parseServerURL(strings.TrimSpace(s)); err == nil && u.Host != "" {
 			hosts = append(hosts, u.Host)
 		} else {
 			hosts = append(hosts, "<unparsable>")

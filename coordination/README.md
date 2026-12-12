@@ -107,7 +107,7 @@ defer m.Unlock(ctx)
 
 - The bucket must have a TTL (`ErrKvBucketNoTTL` otherwise): it is the lease, and it frees the lock if the holder crashes.
 - `CreateMutexBucket` creates such a bucket, or opens an existing one. On NATS 2.11+ it also turns on limit markers (`LimitMarkerTTL`), so an expired lock is announced to waiting `Lock` calls at once instead of on their next poll (up to about 2s later).
-- `Lock` waits until the lock is free, and wakes as soon as the holder releases it. Only `ctx` bounds the wait. `maxRetries` counts lost races for a released lock (`ErrMaxRetriesExceeded`). While held, the lease is renewed every `renewalInterval`.
+- `Lock` waits until the lock is free, and wakes as soon as the holder releases it. Only `ctx` bounds the wait. `maxRetries` counts lost races for a lock it saw released on the watch (`ErrMaxRetriesExceeded`); a lock that expires silently and is taken before the next poll is not counted. While held, the lease is renewed every third of `renewalInterval`, and at least every third of the bucket TTL.
 - `TryLock(ctx, 0)` returns `ErrLockAlreadyHeldByOther` at once if the lock is taken. `TryLock(ctx, ttl)` takes a fixed, unrenewed lease of `ttl`. That needs a bucket with `LimitMarkerTTL` (NATS 2.11+), such as one from `CreateMutexBucket`.
 - If renewal fails, the instance stops treating the lock as held. Check `IsAcquired()` before work that must stay exclusive.
 
@@ -134,7 +134,8 @@ if err == nil && !res.Allowed {
 
 - A denied request is not an error: check `res.Allowed`. Denied requests write nothing.
 - Use `NewLimit(rate, period, burst)` for a burst size different from the rate.
-- Keys expire after `WithCleanupTTL` (default 24h) without requests. A limit whose burst window exceeds that TTL is rejected.
+- Keys expire after `WithCleanupTTL` (default 24h) without requests. A limit whose burst window exceeds that TTL is rejected, and so is one whose window would end past the largest Unix-nanosecond time (year 2262).
+- `Close` makes calls in progress, including ones waiting on the bucket, return `ErrLimiterClosed`.
 - Each instance uses its own clock, so clock skew between instances loosens or tightens the limit by about the skew.
 
 ## Semaphore
@@ -156,6 +157,7 @@ default:
 
 - Permits and places in the queue are leases (`WithLeaseTTL`, default 15s), renewed in the background every third of that. An instance that dies frees its permits, and leaves the queue, once its leases run out.
 - `Permit.Lost()` is closed if this instance's lease runs out, for example after renewals fail or after `Close`. Check it before work that must stay within the limit.
+- If `Release` fails with an error other than `ErrPermitLost`, the permit is still held and renewed: call `Release` again.
 - `TryAcquire` returns `ErrNoPermitAvailable` instead of waiting. It does not take a permit that a queued waiter is entitled to.
 - If `ctx` ends, `Acquire` gives up its place in the queue. `Close` interrupts waiting `Acquire` calls and stops renewals; it does not release held permits.
 - Every instance using a key must use the same capacity (`ErrCapacityMismatch` otherwise). An unused semaphore takes the capacity of the next instance to use it.

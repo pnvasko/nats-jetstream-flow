@@ -48,6 +48,7 @@ agents: AGENTS.md
 	write("b/b.go", "package b\n")
 	write("b/README.md", "# b has no frontmatter, so it is not a module\n")
 	write("c/README.md", "---\nname: c\nunknown: x\n---\n")
+	write("bad_name/README.md", "---\nname: bad_name\n---\n")
 
 	r, err := loadRepo(root)
 	if err != nil {
@@ -63,6 +64,7 @@ agents: AGENTS.md
 		`a/README.md: exports entry "Bar" is not an exported identifier`,
 		`a/README.md: imports example.com/m/b, which has no module README`,
 		`c/README.md: frontmatter: yaml: unmarshal errors`,
+		`bad_name/README.md: name "bad_name" must be kebab-case`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing problem %q in:\n%s", want, got)
