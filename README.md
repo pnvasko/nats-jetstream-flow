@@ -13,7 +13,7 @@ A Go toolkit for building reliable distributed workflows, state management, and 
 -   **Optimistic Concurrency Control:** Handling concurrent updates to shared state using Read-Modify-Write (RMW) cycles with automatic retries (`ErrWrongLastSequence`).
 -   **Workflow Orchestration:** Processing messages in a flow-like manner, coordinating state updates across distributed workers.
 -   **Stream Processing:** Consuming JetStream messages, passing them through composable flow stages (map, split, fan-out, merge), and publishing results back to JetStream with explicit ack/nack handling.
--   **Coordination Primitives:** Distributed mutexes and wait groups built on JetStream KV.
+-   **Coordination Primitives:** Distributed mutexes, wait groups and rate limiters built on JetStream KV.
 -   **Observability:** Integrating tracing and logging for better insight into distributed operations.
 
 ## Inspiration
@@ -36,6 +36,7 @@ If you are building a distributed system in Go and are using NATS JetStream, thi
     -   Context-aware operations (`Update`, `Read`, `Reset`, `Watch`, `Delete`).
 -   **`coordination/Mutex`:** A distributed lock on a JetStream KV key, with lease renewal (`Lock`) or a fixed lease (`TryLock`).
 -   **`coordination/WaitGroup`:** A distributed wait group (`Add`, `Done`, `Wait`) keyed by group ID.
+-   **`coordination/Limiter`:** A distributed rate limiter (GCRA) on JetStream KV: `Allow` / `AllowN` per key against a `Limit` such as `PerSecond(10)`, enforced across all instances sharing the bucket.
 -   **Root package (`nats_jetstream_flow`):** JetStream integration for flows:
     -   `Connect` / `ConnectionConfig`: connects to NATS (credentials file, TLS, reconnect and ping settings) and opens JetStream. The first attempt fails fast with its real cause, and credentials in server URLs are kept out of errors.
     -   `StreamSource`: a pull consumer that decodes messages into `flow.MessageData` and acks, nacks (with configurable delay, see `Delay`) or terminates them as downstream stages report back.
