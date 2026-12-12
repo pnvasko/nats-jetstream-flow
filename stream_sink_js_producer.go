@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/panjf2000/ants/v2"
 	"github.com/pnvasko/nats-jetstream-flow/common"
@@ -29,8 +28,6 @@ type StreamSinkConfig struct {
 	*StreamConfig
 	sendPoolSize        int
 	sendPoolSizePerPool int
-	drainConn           bool          // Determines whether to drain the connection when the upstream is closed.
-	pubOpts             []nats.PubOpt // PubOpt configures options for publishing JetStream messages.
 }
 
 type StreamSinkConfigOption func(*StreamSinkConfig) error
@@ -58,8 +55,6 @@ func NewStreamSinkConfig(config StreamConfiguration, opts ...StreamSinkConfigOpt
 		StreamConfig:        streamConfig,
 		sendPoolSize:        flow.DefaultPoolSize,
 		sendPoolSizePerPool: flow.DefaultPoolSizePerPool,
-		drainConn:           true,
-		pubOpts:             []nats.PubOpt{},
 	}
 
 	for _, opt := range opts {
@@ -174,12 +169,14 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 
 	ss.completePool, err = ants.NewMultiPoolWithFunc(ss.sendPoolSize, ss.sendPoolSizePerPool, func(im interface{}) {
 		defer ss.wg.Done()
-		messages, ok := im.(*flow.Messages)
+		task, ok := im.(*completionTask)
 		if !ok {
-			ss.logger.Ctx(ss.ctx).Sugar().Errorf("stream sink complete input not *Future type [%T]", im)
+			ss.logger.Ctx(ss.ctx).Sugar().Errorf("stream sink complete input not *completionTask type [%T]", im)
 			return
 		}
-		msgCompleteSpanCtx, msgCompleteSpan := ss.tracer.Start(ctx, fmt.Sprintf("%s.message.complete", ss.spanName))
+		defer task.release()
+		messages := task.messages
+		msgCompleteSpanCtx, msgCompleteSpan := ss.tracer.Start(task.ctx, fmt.Sprintf("%s.message.complete", ss.spanName))
 
 		// The input is settled only once the completion handler has finished: acked if it
 		// succeeded, nacked (so it is redelivered) if it returned an error or panicked.
@@ -304,14 +301,33 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 // submitCompletion hands msgs to the completion pool. If it cannot be submitted, the input
 // is nacked so it is redelivered, and false is returned.
 func (ss *StreamSinkProducer[T]) submitCompletion(ctx context.Context, msgs *flow.Messages) bool {
+	// Like the consume handlers, the completion handler runs in the input message's context
+	// (so its span joins the message's trace) and is cancelled when the sink stops or the
+	// RunCtx context ends; it then fails and the input is nacked for redelivery.
+	var parent context.Context
+	if msgs.OriginalMessage != nil {
+		parent = msgs.OriginalMessage.Context()
+	}
+	taskCtx, release := flow.LinkContext(parent, ctx, ss.ctx)
+	task := &completionTask{ctx: taskCtx, release: release, messages: msgs}
+
 	ss.wg.Add(1)
-	if err := ss.completePool.Invoke(msgs); err != nil {
+	if err := ss.completePool.Invoke(task); err != nil {
+		release()
 		ss.wg.Done()
 		ss.logger.Ctx(ctx).Warn("stream sink failed to submit completion; nacking input", zap.Error(err), zap.String("sink", ss.name))
 		ss.settle(msgs.OriginalMessage, err)
 		return false
 	}
 	return true
+}
+
+// completionTask is one completion handler call: the processed messages and the context
+// the handler runs in, released once it returns.
+type completionTask struct {
+	ctx      context.Context
+	release  func()
+	messages *flow.Messages
 }
 
 // settle acks the input message after a successful completion, or nacks it otherwise.
