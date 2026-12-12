@@ -32,7 +32,7 @@ func (log *LibLogger) ZapLogger() *zap.Logger {
 
 func NewLoggerWithParams(dsn, serviceName, environment, version, key string, debug bool) (*LibLogger, error) {
 	cfg := DevOtlpConfig{
-		debug:       true,
+		debug:       debug,
 		dsn:         dsn,
 		serviceName: serviceName,
 		environment: environment,
