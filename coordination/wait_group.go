@@ -51,7 +51,7 @@ func NewWaitGroup(ctx context.Context, js jetstream.JetStream, tracer trace.Trac
 	}
 
 	if w.bucketName == "" {
-		w.bucketName = fmt.Sprintf("%s_%s", defaultWaitGroupBucketPrefix, w.scope)
+		w.bucketName = w.defaultBucketName(defaultWaitGroupBucketPrefix)
 	}
 
 	if w.cleanupTTL >= 0 && w.cleanupTTL <= time.Duration(100)*time.Millisecond {

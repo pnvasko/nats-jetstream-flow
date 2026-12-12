@@ -1,6 +1,7 @@
 package nats_jetstream_flow
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -67,8 +68,14 @@ func WithDiscardPolicyMsgsPerSubject(v bool) StreamConfigOption {
 	}
 }
 
+// WithMaxMsgsPerSubject limits how many messages the stream keeps per subject, under any
+// discard policy. Without it, a DiscardNew stream keeps one message per subject and a
+// DiscardOld stream has no per-subject limit.
 func WithMaxMsgsPerSubject(n int64) StreamConfigOption {
 	return func(cfg *StreamConfig) error {
+		if n <= 0 {
+			return fmt.Errorf("max messages per subject must be positive, got %d", n)
+		}
 		cfg.maxMsgsPerSubject = n
 		return nil
 	}
@@ -107,7 +114,6 @@ func NewStreamConfig(streamName string, subjects []string, opts ...StreamConfigO
 	cfg := &StreamConfig{
 		streamName:                  streamName,
 		subjects:                    subjects,
-		maxMsgsPerSubject:           defaultMaxMsgsPerSubject,
 		retentionPolicy:             defaultRetentionPolicy,
 		discardPolicy:               defaultDiscardPolicy,
 		streamStorageType:           defaultStreamStorage,
@@ -143,8 +149,16 @@ func (sc StreamConfig) CleanupTTL() time.Duration {
 	return sc.cleanupTTL
 }
 
+// MaxMsgsPerSubject returns the effective per-subject limit (0 = none): the value set with
+// WithMaxMsgsPerSubject, else defaultMaxMsgsPerSubject for a DiscardNew stream.
 func (sc StreamConfig) MaxMsgsPerSubject() int64 {
-	return sc.maxMsgsPerSubject
+	if sc.maxMsgsPerSubject > 0 {
+		return sc.maxMsgsPerSubject
+	}
+	if sc.discardPolicy == jetstream.DiscardNew {
+		return defaultMaxMsgsPerSubject
+	}
+	return 0
 }
 
 func (sc StreamConfig) DiscardPolicy() jetstream.DiscardPolicy {

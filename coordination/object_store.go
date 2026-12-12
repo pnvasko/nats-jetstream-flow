@@ -113,7 +113,7 @@ func NewObjectStore[T Object, UpdateInput any](ctx context.Context,
 	}
 
 	if m.bucketName == "" {
-		m.bucketName = fmt.Sprintf("%s_%s", defaultObjectStoreBucketPrefix, m.scope)
+		m.bucketName = m.defaultBucketName(defaultObjectStoreBucketPrefix)
 	}
 
 	keyValueConfig := jetstream.KeyValueConfig{

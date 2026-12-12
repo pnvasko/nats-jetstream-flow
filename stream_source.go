@@ -44,8 +44,14 @@ type StreamSourceConfig struct {
 
 type StreamSourceConfigOption func(*StreamSourceConfig) error
 
+// WithFetchBatchSizeStreamSource sets how many messages the consumer pulls per request
+// (jetstream.PullMaxMessages). Without it the nats.go default applies. A PullMaxMessages
+// passed with WithPullOptions takes precedence; it cannot be combined with PullMaxBytes.
 func WithFetchBatchSizeStreamSource(n int) StreamSourceConfigOption {
 	return func(cfg *StreamSourceConfig) error {
+		if n <= 0 {
+			return fmt.Errorf("fetch batch size must be positive, got %d", n)
+		}
 		cfg.fetchBatchSize = n
 		return nil
 	}
@@ -121,7 +127,6 @@ func NewJetStreamSourceConfig(js jetstream.JetStream, streamName string, subject
 		poolSize:                flow.DefaultPoolSize,
 		poolSizePerPool:         flow.DefaultPoolSizePerPool,
 		outputChannelBufferSize: defaultBufferSize,
-		fetchBatchSize:          1,
 		ackAsync:                true,
 		nakDelay:                NewStaticDelay(defaultNakDelay),
 		processAckWait:          defaultProcessAckWait,
@@ -470,6 +475,13 @@ func (ss *StreamSource[T]) RunCtx(ctx context.Context) error {
 	// processCtx is cancelled on shutdown; workers use it to abandon in-flight messages.
 	processCtx, cancelProcess := context.WithCancel(context.Background())
 
+	// The fetch batch size goes first so that an explicit PullMaxMessages pull option wins.
+	var pullOptions []jetstream.PullConsumeOpt
+	if ss.config.fetchBatchSize > 0 {
+		pullOptions = append(pullOptions, jetstream.PullMaxMessages(ss.config.fetchBatchSize))
+	}
+	pullOptions = append(pullOptions, ss.config.pullOptions...)
+
 	consumeContext, err := ss.consumer.Consume(func(msg jetstream.Msg) {
 		job := &streamSourceJob{ctx: processCtx, jsMsg: msg}
 		ss.wg.Add(1)
@@ -481,7 +493,7 @@ func (ss *StreamSource[T]) RunCtx(ctx context.Context) error {
 			}
 			return
 		}
-	}, ss.config.pullOptions...)
+	}, pullOptions...)
 	if err != nil {
 		cancelProcess()
 		ss.finish()

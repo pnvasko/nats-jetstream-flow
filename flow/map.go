@@ -73,7 +73,7 @@ func NewMap[T, R any](baseCtx context.Context, mapFunction MapFunction[T, R], po
 		in:                 make(chan any),
 		out:                make(chan any),
 		mapPoolSize:        DefaultPoolSize,
-		mapPoolSizePerPool: DefaultPoolSizePerPool,
+		mapPoolSizePerPool: poolSizeOrDefault(poolSizePerPool, DefaultPoolSizePerPool),
 		awaitCompletion:    defaultSinkAwaitCompletion,
 		tracer:             tracer,
 		logger:             logger,
