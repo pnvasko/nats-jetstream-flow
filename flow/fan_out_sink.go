@@ -153,8 +153,10 @@ func (fos *FanOutSink[T]) Close(ctx context.Context) error {
 	case <-waitWG:
 	}
 
+	// Every handler has returned by now; a slow release only means ants' idle worker
+	// goroutines are still winding down, so log it rather than fail Close.
 	if err := fos.consumePool.ReleaseTimeout(releaseTimeout(ctx)); err != nil && !errors.Is(err, ants.ErrPoolClosed) {
-		return fmt.Errorf("fanout sink %q: release pool: %w", fos.name, err)
+		fos.logger.Ctx(fos.ctx).Warn("fanout sink: pool release did not finish in time", zap.Error(err), zap.String("sink", fos.name))
 	}
 	return nil
 }

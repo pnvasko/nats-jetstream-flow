@@ -257,15 +257,20 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	// No more work can be submitted: release this sink's own pools.
+	// No more work can be submitted: release this sink's own pools. Every task has returned
+	// by now; a slow release only means ants' idle worker goroutines are still winding down,
+	// so log it rather than fail Close.
 	timeout := 2 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = max(time.Until(deadline), time.Millisecond)
 	}
-	return errors.Join(
+	if err := errors.Join(
 		ignorePoolClosed(ss.consumePool.ReleaseTimeout(timeout)),
 		ignorePoolClosed(ss.completePool.ReleaseTimeout(timeout)),
-	)
+	); err != nil {
+		ss.logger.Ctx(ss.ctx).Warn("stream sink: pool release did not finish in time", zap.Error(err), zap.String("sink", ss.name))
+	}
+	return nil
 }
 
 // ignorePoolClosed treats releasing an already-released pool as success, so Close is idempotent.

@@ -126,7 +126,10 @@ func (m *MapUnTyped) RunCtx(ctx context.Context) error {
 	return nil
 }
 
+// transmit forwards the map's output to in and closes in when the output ends, so end of
+// stream reaches the next stage. in must have no other producer.
 func (m *MapUnTyped) transmit(in Input) {
+	defer close(in.In())
 	for elm := range m.Out() {
 		in.In() <- elm
 	}
