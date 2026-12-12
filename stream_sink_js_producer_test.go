@@ -106,9 +106,10 @@ func TestStreamSinkProducerWithRealNATS(t *testing.T) {
 			t.Fatalf("timed out waiting for completion %d, got %d", i+1, completions.Load())
 		}
 	}
+	// The input is acked by the completion worker after the completion handler returns.
 	select {
 	case <-originalMsg.Acked():
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("original message must be acked after a successful batch")
 	}
 
@@ -151,5 +152,85 @@ func TestStreamSinkProducerCloseReturns(t *testing.T) {
 			require.True(t, sink.consumePool.IsClosed() && sink.completePool.IsClosed(), "Close must release the sink's own pools")
 			requireDefaultAntsPoolUsable(t)
 		})
+	}
+}
+
+// ASTRA-13: the input must be settled only after the completion handler has finished, and
+// a failing completion must nack it so it is redelivered.
+func TestStreamSinkProducerSettlesAfterCompletion(t *testing.T) {
+	baseCtx, logger, nc, js, err := getJS(t)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	tracer := trace.NewNoopTracerProvider().Tracer("test.stream_sink_producer.settle")
+	streamConfig, err := NewStreamConfig("test_stream_settle_01", []string{"test.settle.>"}, WithCleanupTtl(5*time.Minute))
+	require.NoError(t, err)
+	sinkConfig, err := NewStreamSinkConfig(streamConfig)
+	require.NoError(t, err)
+
+	noop := func(context.Context, *flow.Future[*Message]) error { return nil }
+
+	cases := []struct {
+		name      string
+		complete  func() error
+		wantAcked bool
+	}{
+		{"success", func() error { return nil }, true},
+		{"error", func() error { return fmt.Errorf("downstream write failed") }, false},
+		{"panic", func() error { panic("boom") }, false},
+	}
+	for _, tc := range cases {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
+				original, err := NewMessage("settle-"+tc.name, []byte("x"))
+				require.NoError(t, err)
+
+				var ackedDuringHandler atomic.Bool
+				var gotMessages atomic.Int32
+				complete := func(_ context.Context, msgs *flow.Messages) error {
+					select {
+					case <-original.Done():
+						ackedDuringHandler.Store(true)
+					default:
+					}
+					gotMessages.Store(int32(len(msgs.Messages)))
+					return tc.complete()
+				}
+
+				sink, err := NewStreamSinkProducer[*Message](baseCtx, "settle_sink", js, noop, complete, sinkConfig, tracer, logger)
+				require.NoError(t, err)
+				require.NoError(t, sink.Run())
+				defer func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					require.NoError(t, sink.Close(ctx))
+				}()
+
+				if batch {
+					msgs := flow.NewMessages(original)
+					part, err := NewMessage("part", []byte("y"))
+					require.NoError(t, err)
+					msgs.Messages = append(msgs.Messages, part)
+					sink.In() <- msgs
+				} else {
+					sink.In() <- original
+				}
+
+				select {
+				case <-original.Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("input was never settled")
+				}
+				require.False(t, ackedDuringHandler.Load(), "input must not be settled before the completion handler finishes")
+				require.EqualValues(t, 1, gotMessages.Load(), "the completion handler must receive the processed message")
+
+				select {
+				case <-original.Acked():
+					require.True(t, tc.wantAcked, "a failed completion must not ack the input")
+				case <-original.Nacked():
+					require.False(t, tc.wantAcked, "a successful completion must ack the input")
+				}
+			})
+		}
 	}
 }

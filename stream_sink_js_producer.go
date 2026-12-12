@@ -180,17 +180,22 @@ func NewStreamSinkProducer[T flow.Message](ctx context.Context,
 		}
 		msgCompleteSpanCtx, msgCompleteSpan := ss.tracer.Start(ctx, fmt.Sprintf("%s.message.complete", ss.spanName))
 
+		// The input is settled only once the completion handler has finished: acked if it
+		// succeeded, nacked (so it is redelivered) if it returned an error or panicked.
+		var completeErr error
 		defer func() {
 			if x := recover(); x != nil {
-				ss.logger.Ctx(ss.ctx).Error("complete future error", zap.Error(fmt.Errorf("%v", x)))
+				completeErr = fmt.Errorf("complete handler panic: %v", x)
 			}
+			if completeErr != nil {
+				msgCompleteSpan.SetStatus(codes.Error, completeErr.Error())
+				ss.logger.Ctx(ss.ctx).Error("stream sink completion failed; nacking input", zap.Error(completeErr), zap.String("sink", ss.name))
+			}
+			ss.settle(messages.OriginalMessage, completeErr)
 			msgCompleteSpan.End()
 		}()
 
-		if err := ss.completeHandler(msgCompleteSpanCtx, messages); err != nil {
-			msgCompleteSpan.SetStatus(codes.Error, err.Error())
-			return
-		}
+		completeErr = ss.completeHandler(msgCompleteSpanCtx, messages)
 	}, ants.RoundRobin)
 	if err != nil {
 		_ = ss.consumePool.ReleaseTimeout(time.Second)
@@ -273,6 +278,35 @@ func (ss *StreamSinkProducer[T]) Close(ctx context.Context) error {
 	return nil
 }
 
+// submitCompletion hands msgs to the completion pool. If it cannot be submitted, the input
+// is nacked so it is redelivered, and false is returned.
+func (ss *StreamSinkProducer[T]) submitCompletion(ctx context.Context, msgs *flow.Messages) bool {
+	ss.wg.Add(1)
+	if err := ss.completePool.Invoke(msgs); err != nil {
+		ss.wg.Done()
+		ss.logger.Ctx(ctx).Warn("stream sink failed to submit completion; nacking input", zap.Error(err), zap.String("sink", ss.name))
+		ss.settle(msgs.OriginalMessage, err)
+		return false
+	}
+	return true
+}
+
+// settle acks the input message after a successful completion, or nacks it otherwise.
+func (ss *StreamSinkProducer[T]) settle(msg flow.Message, err error) {
+	if msg == nil {
+		return
+	}
+	if err == nil {
+		if !msg.Ack() {
+			ss.logger.Ctx(ss.ctx).Error("failed to Ack message: it was already nacked", zap.String("sink", ss.name))
+		}
+		return
+	}
+	if !msg.Nack() {
+		ss.logger.Ctx(ss.ctx).Error("failed to Nack message: it was already acked", zap.String("sink", ss.name))
+	}
+}
+
 // ignorePoolClosed treats releasing an already-released pool as success, so Close is idempotent.
 func ignorePoolClosed(err error) error {
 	if errors.Is(err, ants.ErrPoolClosed) {
@@ -324,15 +358,8 @@ LOOP:
 				}
 				errs := futures.Await()
 				if len(errs) == 0 {
-					message.Done()
-					if ok := message.Ack(); !ok {
-						ss.logger.Ctx(ctx).Sugar().Errorf("failed to Ack message")
-					}
-					flowMsg := flow.NewMessages(message)
-					ss.wg.Add(1)
-					if err := ss.completePool.Invoke(flowMsg); err != nil {
-						ss.wg.Done()
-						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
+					// Acked by the completion worker once the completion handler succeeds.
+					if !ss.submitCompletion(ctx, msgs.Copy()) {
 						return
 					}
 				} else {
@@ -366,14 +393,8 @@ LOOP:
 				errs := futures.Await()
 				// todo. select func for Ack or Nack by error
 				if len(errs) == 0 {
-					completeMessage := message.Copy()
-					if ok := message.OriginalMessage.Ack(); !ok {
-						ss.logger.Ctx(ctx).Sugar().Errorf("failed to Ack message")
-					}
-					ss.wg.Add(1)
-					if err := ss.completePool.Invoke(completeMessage); err != nil {
-						ss.wg.Done()
-						ss.logger.Ctx(ctx).Warn("stream sink failed to invoke processing function for input messages", zap.Error(err))
+					// Acked by the completion worker once the completion handler succeeds.
+					if !ss.submitCompletion(ctx, message.Copy()) {
 						return
 					}
 				} else {
