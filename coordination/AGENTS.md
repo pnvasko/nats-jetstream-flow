@@ -30,8 +30,8 @@ Tests set their own env vars (`setEnvironment` in `test_utils.go`). Without a se
 
 ## Gotchas
 
-- `NewMutex` takes the caller's bucket; the other constructors create their own. Their bucket names, prefixes and TTL options do not apply to an existing bucket.
-- `TryLock` with a TTL fails on NATS < 2.11 or on a bucket without `LimitMarkerTTL`.
+- `NewMutex` takes the caller's bucket (`CreateMutexBucket` makes one); the other constructors create their own. Their bucket names, prefixes and TTL options do not apply to an existing bucket.
+- `TryLock` with a TTL fails on NATS < 2.11 or on a bucket without `LimitMarkerTTL`. `CreateMutexBucket` sets it when the server supports it and silently leaves it off otherwise; tests that need it skip on older servers (`serverHasLimitMarkers`).
 - `WaitGroup` rejects a cleanup TTL of 100ms or less.
 - `Semaphore` rejects any cleanup TTL, a lease TTL under 300ms, and an existing bucket whose TTL is shorter than the lease.
 - `Counter` (`counter.go`) is an interface with no implementation in this package; `examples/models` implements it.

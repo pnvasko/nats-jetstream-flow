@@ -82,7 +82,7 @@ Distributed state store, mutex, semaphore, wait group and rate limiter on JetStr
 - **Import:** `github.com/pnvasko/nats-jetstream-flow/coordination`
 - **Type:** package · **Stability:** stable · **Language:** go
 - **Capabilities:** `distributed-state`, `optimistic-concurrency`, `distributed-locking`, `exclusive-job-execution`, `lease-management`, `distributed-wait-group`, `rate-limiting`, `distributed-semaphore`, `fifo-queue`, `kv-watch`
-- **Exports:** `Object`, `ObjectStore`, `NewObjectStore`, `LabelParams`, `Mutex`, `NewMutex`, `WaitGroup`, `NewWaitGroup`, `Limiter`, `NewLimiter`, `Limit`, `PerSecond`, `LimitResult`, `Semaphore`, `NewSemaphore`, `Permit`, `SemaphoreStatus`, `WithLeaseTTL`, `StoreOption`, `WithScope`, `WithBucketName`, `WithBucketPrefix`, `WithCleanupTTL`, `WithRetryWait`, `WithMaxRetryAttempts`, `ErrLockAlreadyHeldByOther`, `ErrLockLost`, `ErrMaxRetriesExceeded`, `ErrNoPermitAvailable`, `ErrPermitLost`, `ErrCapacityMismatch`
+- **Exports:** `Object`, `ObjectStore`, `NewObjectStore`, `LabelParams`, `Mutex`, `NewMutex`, `CreateMutexBucket`, `WaitGroup`, `NewWaitGroup`, `Limiter`, `NewLimiter`, `Limit`, `PerSecond`, `LimitResult`, `Semaphore`, `NewSemaphore`, `Permit`, `SemaphoreStatus`, `WithLeaseTTL`, `StoreOption`, `WithScope`, `WithBucketName`, `WithBucketPrefix`, `WithCleanupTTL`, `WithRetryWait`, `WithMaxRetryAttempts`, `ErrLockAlreadyHeldByOther`, `ErrLockLost`, `ErrMaxRetriesExceeded`, `ErrNoPermitAvailable`, `ErrPermitLost`, `ErrCapacityMismatch`
 - **Uses:** `common`, `proto`
 - **Dependencies:** `nats-jetstream`
 - **Keywords:** `mutex`, `lock`, `gcra`, `read-modify-write`, `compare-and-set`, `barrier`, `concurrency-limit`
